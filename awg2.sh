@@ -725,6 +725,30 @@ _postup_lines() {
 readonly -f _postup_lines
 export -f _postup_lines
 
+write_client_conf() {
+  local f="$1" priv="$2" addr="$3" psk="$4" dns="$5" mtu="$6" ep="${7:-}" srv_pub
+  srv_pub=$(conf_iface_get PrivateKey | awg pubkey) || return 1
+  {
+    echo "[Interface]"
+    echo "PrivateKey = $priv"
+    echo "Address = $addr"
+    echo "DNS = $dns"
+    echo "MTU = $mtu"
+    server_params
+    i_lines_block
+    echo ""
+    echo "[Peer]"
+    echo "PublicKey = $srv_pub"
+    echo "PresharedKey = $psk"
+    echo "Endpoint = ${ep:-$(entry_direct)}"
+    echo "AllowedIPs = 0.0.0.0/0"
+    echo "PersistentKeepalive = $(keepalive_for "$(server_proto)")"
+  } | write_file "$f" 600
+}
+readonly -f write_client_conf
+export -f write_client_conf
+
+
 # /etc/profile.d/custom-compat.sh[scriptname-compat.sh] — оверлей apt → pm для dnf-систем.
 # Подключается через BASH_ENV=/etc/profile.d/custom-compat.sh (см. /etc/environment).
 
@@ -21127,5 +21151,5 @@ if __name__ == "__main__":
     main()
 __AWG2_PY_HELPER__
 
-_BUILD_SUM=1cd629e53521349a
+_BUILD_SUM=e4c99424f8cd4713
 main "$@"
