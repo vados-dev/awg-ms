@@ -17,8 +17,11 @@ import json
 import logging
 import os
 import re
+import shutil
 import socket
+import subprocess
 import sys
+import tarfile
 import time
 from urllib.parse import urlencode
 
@@ -34,6 +37,7 @@ except ImportError:
 import aiohttp  # noqa: E402
 from aiogram.client.session.base import BaseSession  # noqa: E402
 from aiogram.exceptions import TelegramBadRequest  # noqa: E402
+from aiogram.fsm.storage.base import StorageKey  # noqa: E402
 from aiogram.types import (CallbackQuery, Chat, ChatMemberLeft, ChatMemberMember, ChatMemberUpdated,  # noqa: E402
                            InlineKeyboardMarkup, Message, MessageEntity, Sticker, StickerSet, Update, User)
 
@@ -1170,16 +1174,36 @@ async def run():
     # WARP (wg, настроен): кнопка «Обновить скаут» и версия сканера в подсказке
     async def warp_call(*args, **kw):
         if args[:2] == ("warp", "status"):
-            return botapi.Result(True, 0, {"backend": "wg", "configured": True, "up": True, "scout": "0.13.2"},
+            return botapi.Result(True, 0, {"backend": "wg", "configured": True, "up": True, "scout": "0.13.2",
+                                           "autopilot": WARP_AP[0], "country": "DE", "obfs": "Jc 6 · Jmin 10 · Jmax 50 · I1"},
                                  "  Туннель : ● WARP FRA", "")
+        if args[:2] == ("warp", "autopilot"):
+            WARP_AP[0] = args[2] == "on"
+            return botapi.Result(True, 0, None, "Автопилот", "")
         return await real_call(*args, **kw)
+    WARP_AP = [False]
+    from awgbot.sections import tunnels as tunmod
     botapi.call = warp_call
+    real_jobs_start = tunmod.jobs.start
+    started = []
+
+    async def fake_start(target, title, *args, **kw):
+        started.append((title, args))
+    tunmod.jobs.start = fake_start
     try:
         text, buttons = screen(await press("warp"))
+        chk("экран WARP: «🔄 Обновить скаут» рядом с поиском endpoint, в подсказке — версия warpscout",
+            ("🔄 Обновить скаут", "warp:scout") in buttons and "сейчас 0.13.2" in text, [text, buttons])
+        chk("экран WARP: «🎭 Обфускация» и автопилот (выключен), в подсказке — страна поиска",
+            ("🎭 Обфускация", "warp:obfs") in buttons and ("⬜️ Автопилот", "warp:ap:on") in buttons
+            and "в стране DE" in text, [text, buttons])
+        text, buttons = screen(await press("warp:ap:on"))
+        chk("автопилот включается кнопкой — экран обновлён", ("✅ Автопилот", "warp:ap:off") in buttons and WARP_AP[0], buttons)
+        await press("warp:obfs")
+        chk("«🎭 Обфускация» — задача «warp obfs auto»", started and started[-1][1] == ("warp", "obfs", "auto"), started)
     finally:
         botapi.call = real_call
-    chk("экран WARP: «🔄 Обновить скаут» рядом с поиском endpoint, в подсказке — версия warpscout",
-        ("🔄 Обновить скаут", "warp:scout") in buttons and "сейчас 0.13.2" in text, [text, buttons])
+        tunmod.jobs.start = real_jobs_start
     al.api.data = real_data
 
     CL = {"newer": True, "sections": [{"version": "v1.2.1", "title": "2026-10-08",
@@ -1534,6 +1558,11 @@ async def run():
     chk("«Через WARP» — адреса клиентов обфускатора в списке WARP, экран: выбрано, WARP выключен",
         os.path.exists(wl) and open(wl).read().split() == ["10.77.1.2"] and ("🔘 Через WARP", "wo:rs:*|w") in buttons
         and "через WARP</b> — WARP выключен, пока напрямую" in text, [text, buttons])
+    chk("WARP выключен — кнопка «Включить WARP» прямо на экране выхода", ("▶️ Включить WARP", "wo:ton:*") in buttons, buttons)
+    text, buttons = screen(await press("wo:ton:*"))
+    chk("работают exit-ноды — сначала вопрос: одновременно один туннель, выключить их и включить WARP",
+        "Сейчас работает <b>exit-ноды</b>" in text and "одновременно — только один туннель" in text
+        and ("✅ Переключить", "wo:tsw:*") in buttons and any(d == "wo:rt:*" for _, d in buttons), [text, buttons])
     text, buttons = screen(await press("wo"))
     chk("главный экран: «через WARP — WARP выключен, пока напрямую»",
         "через WARP</b> — WARP выключен, пока напрямую" in text, text)
@@ -1632,6 +1661,70 @@ async def run():
     await press("wo:ren:clus2")
     text, _ = screen(await say("clus"))
     chk("и обратно — карточка clus", "<b>🛡 clus</b>" in text and store.monitored("wgobf:clus"), text)
+
+    # Профили обфускации, профиль клиента, IPv6, ссылка установки
+    from awgbot import instlink
+    from awgbot.sections import wgobf as wgobfmod
+    with open(ACTIVE, "a") as f:
+        f.write("awg-wgobf.service\n")
+    text, buttons = screen(await press("wo"))
+    chk("обфускатор: кнопки «Профили» и «IPv6»", ("🎛 Профили (1)", "wo:pl") in buttons and ("⬜️ IPv6", "wo:v6:on") in buttons,
+        buttons)
+    text, buttons = screen(await press("wo:pl"))
+    chk("профили: основной в списке, кнопка «Новый профиль»", "основной" in text and "45888/udp · STUN" in text
+        and any(d == "wo:pv:main" for _, d in buttons) and ("➕ Новый профиль", "wo:pa") in buttons, [text, buttons])
+    text, buttons = screen(await press("wo:pv:main"))
+    datas = [d for _, d in buttons]
+    chk("основной профиль: маскировка → NONE (без MEDIA), max-dummy, idle, ключ; без obfuscate-bytes и удаления",
+        "wo:pm:main|NONE" in datas and "wo:pm:main|MEDIA" not in datas and "wo:pd:main" in datas and "wo:pi:main" in datas
+        and "wo:pk:main" in datas and "wo:pob:main" not in datas and "wo:pdel:main" not in datas
+        and "max-dummy: 4" in text, [text, buttons])
+    await press("wo:pd:main")
+    text, _ = screen(await say("016"))
+    chk("max-dummy: ведущий ноль — повторный вопрос", "без ведущих нулей" in text, text)
+    text, buttons = screen(await say("40"))
+    with open(os.path.join(ROOT, "etc/awg-wgobf/state")) as f:
+        wst = f.read()
+    chk("max-dummy основного сохранён — экран профиля", "max-dummy: 40" in text and "DUMMY=40" in wst, [text, wst])
+    await press("wo:pi:main")
+    text, _ = screen(await say("5"))
+    chk("idle-timeout 5 — отказ awg2, вопрос заново", "10-86400" in text, text)
+    text, buttons = screen(await press("wo:cp:clus"))
+    chk("профиль клиента: список профилей, текущий отмечен", "Сейчас: <b>основной</b>" in text
+        and ("🔘 основной", "wo:cps:clus|0") in buttons, [text, buttons])
+    await press("wo:cps:clus|7")                      # устаревшая кнопка — без изменений
+    text, buttons = screen(await press("wo:v:clus"))
+    chk("карточка: профиль, «Ссылка установки» и «Профиль»", "Профиль: основной" in text
+        and ("🔗 Ссылка установки", "wo:il:clus") in buttons and ("🎛 Профиль", "wo:cp:clus") in buttons, [text, buttons])
+    text, buttons = screen(await press("wo:il:clus"))
+    chk("ссылка установки без Mini App и открытой веб-панели — объяснение", "Включи Mini App" in text, text)
+    real_base = wgobfmod.install_base
+
+    async def fake_base():
+        return "https://vpn.example:8443/"
+    wgobfmod.install_base = fake_base
+    try:
+        text, buttons = screen(await press("wo:il:clus"))
+    finally:
+        wgobfmod.install_base = real_base
+    m = re.search(r"<code>https://vpn\.example:8443/api/install/([A-Za-z0-9_-]{32})</code>", text)
+    rid = next((d.split("|")[1] for _, d in buttons if d.startswith("wo:ilx:clus|")), "")
+    chk("ссылка установки — только для AWG Manager (без curl | bash): ссылка, срок и «Отозвать»",
+        m and "AWG Manager" in text and "Ссылка установки Phobos" in text and "один раз" in text
+        and "curl" not in text and "sudo bash" not in text
+        and instlink._peek(m.group(1)) and instlink._peek(m.group(1))["pub"] == "CPUB=" and rid, [text, buttons])
+    if m:
+        await press(f"wo:ilx:clus|{rid}")
+        chk("ссылка установки отозвана", instlink._peek(m.group(1)) is None)
+    text, buttons = screen(await press("wo:v6:on"))
+    chk("IPv6: у сервера нет IPv6 — причина, без кнопки включения", "нет IPv6" in text
+        and not any(d == "wo:v6ok:on" for _, d in buttons), [text, buttons])
+    text, buttons = screen(await press("wo:pa"))
+    text, _ = screen(await say("main"))
+    chk("новый профиль: имя main — повторный вопрос", "заняты" in text, text)
+    text, buttons = screen(await say("media"))
+    chk("новый профиль: выбор маскировки MEDIA, STUN, NONE", ("🎭 MEDIA", "wo:pam:media|MEDIA") in buttons
+        and ("🎭 STUN", "wo:pam:media|STUN") in buttons and "минута-две" in text, [text, buttons])
 
     text, buttons = screen(await press("wo:install"))
     chk("установка обфускатора: DNS по умолчанию Cloudflare", "DNS клиентов: Cloudflare" in text, text)
@@ -2336,6 +2429,363 @@ async def run():
     chk("журнал открывается, «Назад» — на экран VK", ("◀️ Назад", "vk") in buttons, [text, buttons])
     no_hourglass("VK и Max")
     botapi.call = real_call_
+
+    print("РФ мимо VPN и почта (порт 25)")
+    text, buttons = screen(await press("srv"))
+    chk("в «Сервере» — кнопки «🇷🇺 РФ мимо VPN» и «✉️ Почта: порт 25»",
+        ("🇷🇺 РФ мимо VPN", "rub") in buttons and ("✉️ Почта: порт 25", "smtp") in buttons, buttons)
+    RBST = {"enabled": False, "active": False, "nets": 0, "updated": 0, "src": "", "error": "", "blocked": 0,
+            "rudirect": True, "home": False}
+    SMST = {"enabled": False, "active": False, "dropped": 0}
+    rb_calls = []
+
+    async def rb_call(*args, **kw):
+        if args[:1] not in (("rublock",), ("smtpblock",)):
+            return await real_call_(*args, **kw)
+        rb_calls.append((args, kw.get("timeout")))
+        st = RBST if args[0] == "rublock" else SMST
+        if args[1] == "status":
+            return botapi.Result(True, data=json.loads(json.dumps(st)))
+        if args == ("rublock", "on") and RBST["rudirect"]:
+            return botapi.Result(False, error="Включено «РФ напрямую» — это противоположный режим")
+        if args == ("rublock", "on"):
+            RBST.update(enabled=True, active=True, nets=8712, updated=1791500000, src="ipverse", blocked=1234,
+                        home=True, error="Список <b> короткий")
+        if args == ("smtpblock", "on"):
+            SMST.update(enabled=True, active=True, dropped=56789)
+        if args[1] == "off":
+            st.update(enabled=False, active=False)
+        return botapi.Result(True)
+    botapi.call = rb_call
+    text, buttons = screen(await press("rub"))
+    chk("РФ мимо VPN выключено: что делает, подсказка про «РФ напрямую», «Включить», журнал, назад",
+        "⚪️ Выключено" in text and "зарубежного сервера" in text and "противоположный режим" in text
+        and ("✅ Включить", "rub:on") in buttons and ("📜 Журнал", "diag:log:rublock|rub") in buttons
+        and ("◀️ Назад", "srv") in buttons and not any(d == "rub:upd" for _, d in buttons), [text, buttons])
+    text, buttons = screen(await press("rub:on"))
+    chk("включение — с подтверждением и предупреждением про российские сайты",
+        ("✅ Включить", "rub:onok") in buttons and ("✖️ Отмена", "rub") in buttons and "перестанут" in text
+        and not any(c[0] == ("rublock", "on") for c in rb_calls), [text, buttons])
+    text, buttons = screen(await press("rub:onok"))
+    chk("при «РФ напрямую» — отказ awg2 на экране, остаётся выключено",
+        "противоположный режим" in text and "⚪️ Выключено" in text and ("✅ Включить", "rub:on") in buttons, text)
+    RBST["rudirect"] = False
+    await press("rub:on")
+    text, buttons = screen(await press("rub:onok"))
+    chk("включено: долгий вызов, сети, счётчик, источник, сервер в России — предупреждение, ошибка экранирована",
+        (("rublock", "on"), 240) in rb_calls and "🟢 Включено · сетей России 8 712" in text
+        and "Отказано: 1 234 пакетов" in text and "(ipverse)" in text and "Сервер в России" in text
+        and "&lt;b&gt;" in text and ("🔄 Обновить список", "rub:upd") in buttons and ("⏹ Выключить", "rub:off") in buttons,
+        [rb_calls[-3:], text, buttons])
+    await press("rub:upd")
+    chk("обновить список — долгий вызов", (("rublock", "update"), 240) in rb_calls, rb_calls[-3:])
+    text, buttons = screen(await press("rub:off"))
+    chk("выключение — с подтверждением", ("⏹ Выключить", "rub:offok") in buttons, buttons)
+    text, buttons = screen(await press("rub:offok"))
+    chk("выключено снова", (("rublock", "off"), 60) in rb_calls and "⚪️ Выключено" in text, [rb_calls[-3:], text])
+    text, buttons = screen(await press("diag:log:rublock|rub"))
+    chk("журнал «РФ мимо VPN» открывается, «Назад» — на его экран", ("◀️ Назад", "rub") in buttons, [text, buttons])
+    text, buttons = screen(await press("smtp"))
+    chk("почта: открыт, что делает (465 и 587 работают), «Закрыть», назад",
+        "⚪️ Открыт" in text and "465 и 587" in text and ("🔒 Закрыть порт 25", "smtp:on") in buttons
+        and ("◀️ Назад", "srv") in buttons, [text, buttons])
+    text, buttons = screen(await press("smtp:on"))
+    chk("закрыть — сразу, без подтверждения; счётчик",
+        (("smtpblock", "on"), 60) in rb_calls and "🟢 Порт 25 закрыт" in text and "Отбито: 56 789" in text
+        and ("🔓 Открыть порт 25", "smtp:off") in buttons, [text, buttons])
+    text, buttons = screen(await press("smtp:off"))
+    chk("открыть — с подтверждением", ("🔓 Открыть", "smtp:offok") in buttons and ("✖️ Отмена", "smtp") in buttons
+        and not any(c[0] == ("smtpblock", "off") for c in rb_calls), buttons)
+    text, buttons = screen(await press("smtp:offok"))
+    chk("открыт снова", (("smtpblock", "off"), 60) in rb_calls and "⚪️ Открыт" in text, [rb_calls[-3:], text])
+    no_hourglass("РФ мимо VPN и почта")
+    botapi.call = real_call_
+
+    print("Пароль бэкапов")
+    PW = "S3cret-pass!"
+    BKEY = os.path.join(ROOT, "var/lib/awg2/backup.key")
+    BOUT = os.path.join(ROOT, "var/lib/awg2/backup-out")
+    text, buttons = screen(await press("bk"))
+    chk("в «Бэкапах» — строка пароля и кнопка «🔐 Пароль» у владельца",
+        "🔓 Пароль: не задан" in text and ("🔐 Пароль", "bkp") in buttons, [text, buttons])
+    text, buttons = screen(await press("bkp", user=STRANGER))
+    chk("пароль бэкапов чужому недоступен", ("🔐 Пароль", "bkp") not in buttons and "Пароль бэкапов" not in text, text)
+    text, buttons = screen(await press("bkp"))
+    chk("экран пароля: что шифруется, команда для компьютера, «Задать»",
+        "⚪️ Пароль не задан" in text and "openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -md sha256" in text
+        and ("✏️ Задать пароль", "bkp:set") in buttons and not any(d == "bkp:clr" for _, d in buttons), [text, buttons])
+    await press("bkp:set")
+    sent = await say("short1")
+    said = LAST_SAID[0]
+    text, _ = screen(sent)
+    chk("короткий пароль — переспрашивает с причиной сразу, сообщение с паролем удалено",
+        "от 8 до 128" in text and said in SESSION.deleted and not os.path.exists(BKEY), text)
+    text, _ = screen(await say("пароль-кириллицей"))
+    chk("не латиница — причина сразу", "только латиница" in text and not os.path.exists(BKEY), text)
+    sent = await say(PW)
+    said = LAST_SAID[0]
+    text, _ = screen(sent)
+    chk("верный пароль — просит повторить, сообщение удалено, пароль ещё не записан",
+        "ещё раз" in text and said in SESSION.deleted and not os.path.exists(BKEY), text)
+    sent = await say(PW + "x")
+    said = LAST_SAID[0]
+    text, _ = screen(sent)
+    chk("повтор не совпал — заново с первого шага, ничего не записано, сообщение удалено",
+        "не совпали" in text and "Пришли пароль бэкапов" in text and said in SESSION.deleted and not os.path.exists(BKEY), text)
+    fsm = await DP.storage.get_data(key=StorageKey(bot_id=BOT.id, chat_id=OWNER.id, user_id=OWNER.id))
+    chk("первый ввод не остался в памяти бота", PW not in json.dumps(fsm, ensure_ascii=False), fsm)
+    await say(PW)
+    sent = await say(PW)
+    said = LAST_SAID[0]
+    text, buttons = screen(sent)
+    fsm = await DP.storage.get_data(key=StorageKey(bot_id=BOT.id, chat_id=OWNER.id, user_id=OWNER.id))
+    chk("пароль задан: сообщение удалено, на сервере — файл пароля, экран «задан», «Убрать», в памяти бота — нет",
+        said in SESSION.deleted and open(BKEY).read() == PW + "\n" and "✅ Пароль задан" in text
+        and "🟢 Пароль задан" in text and ("🗑 Убрать пароль", "bkp:clr") in buttons
+        and PW not in json.dumps(fsm, ensure_ascii=False), [text, buttons, fsm])
+    chk("пароля нет ни в одном сообщении бота",
+        not any(PW in (getattr(m, "text", None) or "") + (getattr(m, "caption", None) or "") for _, m in SESSION.sent), "")
+    text, _ = screen(await press("bk"))
+    chk("в «Бэкапах» — пароль задан", "🔐 Пароль: задан" in text, text)
+    mark = len(SESSION.sent)
+    await press("bk:create")
+    chk("бэкап с паролем: задача завершилась", await wait_jobs())
+    d = docs(SESSION.sent[mark:])
+    chk("бэкап с паролем — в чат зашифрованным .enc, подпись про пароль; файл выдачи убран",
+        len(d) == 1 and d[0].document.filename.endswith(".tar.gz.enc") and d[0].document.data[:8] == b"Salted__"
+        and "зашифрован" in d[0].caption and not [f for f in os.listdir(BOUT) if os.listdir(os.path.join(BOUT, f))],
+        [[(m.document.filename, m.caption) for m in d], os.listdir(BOUT) if os.path.isdir(BOUT) else ""])
+    dec = os.path.join(TMP, "bot-dec.tar.gz")
+    enc_in = os.path.join(TMP, "bot-enc.tar.gz.enc")
+    with open(enc_in, "wb") as f:
+        f.write(d[0].document.data if d else b"")
+    pr = subprocess.run(["openssl", "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-iter", "200000", "-md", "sha256",
+                         "-in", enc_in, "-out", dec, "-pass", "stdin"], input=PW + "\n", text=True, capture_output=True)
+    chk("файл из чата расшифровывается паролем — это архив бэкапа", pr.returncode == 0 and tarfile.is_tarfile(dec), pr.stderr)
+    rows = await botapi.data("backup", "list", default=[])
+    idx = next((i for i, b in enumerate(rows[:20]) if b["path"].endswith(".tar.gz") and not b["full"]), 0)
+    await press("bk:list")
+    mark = len(SESSION.sent)
+    await press(f"bk:get:{idx}")
+    d = docs(SESSION.sent[mark:])
+    chk("«Скачать» из списка — тоже зашифрован", len(d) == 1 and d[0].document.data[:8] == b"Salted__"
+        and d[0].document.filename.endswith(".enc"), [(m.document.filename, m.caption) for m in d])
+    mark = len(SESSION.sent)
+    res = await al.backup_due(BOT, force=True)
+    d = [m for m in docs(SESSION.sent[mark:]) if m.chat_id == 111]
+    chk("автобэкап — зашифрован, в подписи — про пароль", res == "done" and len(d) == 1
+        and d[0].document.data[:8] == b"Salted__" and "Зашифрован паролем" in d[0].caption,
+        [res, [(m.document.filename, m.caption) for m in d]])
+    ENC = os.path.join(ROOT, "awg_backup", "awg2_backup_20990101_000000.tar.gz.enc")
+    shutil.copy(enc_in, ENC)
+    await press("bkp")
+    text, buttons = screen(await press("bkp:clr"))
+    chk("убрать пароль — с подтверждением", ("🗑 Убрать", "bkp:clrok") in buttons and os.path.exists(BKEY), buttons)
+    text, buttons = screen(await press("bkp:clrok"))
+    chk("пароль убран", "🗑 Пароль убран" in text and "⚪️ Пароль не задан" in text and not os.path.exists(BKEY), text)
+    rows = await botapi.data("backup", "list", default=[])
+    idx = next(i for i, b in enumerate(rows[:20]) if b["path"] == ENC)
+    await press("bk:list")
+    text, buttons = screen(await press(f"bk:rs:{idx}"))
+    chk("восстановление зашифрованного без своего пароля — бот спрашивает пароль", "Бэкап зашифрован" in text
+        and "удалю" in text, text)
+    sent = await say("wrong-password")
+    said = LAST_SAID[0]
+    text, _ = screen(sent)
+    chk("неверный пароль — переспрашивает «не подходит», сообщение удалено", "не подходит" in text
+        and said in SESSION.deleted and text.count("⚠️") == 1, text)
+    sent = await say("wrong-again1")
+    text, _ = screen(sent)
+    chk("второй неверный — предупреждение одно, не копятся", text.count("⚠️") == 1, text)
+    sent = await say(PW)
+    said = LAST_SAID[0]
+    text, buttons = screen(sent)
+    chk("верный пароль — экран восстановления с 🔐, сообщение удалено",
+        said in SESSION.deleted and "♻️ Восстановление" in text and "🔐" in text and ("♻️ Восстановить", "bk:go") in buttons,
+        [text, buttons])
+    started = []
+    real_job_start = botapi.job_start
+
+    async def fake_job_start(*args, stdin=None):
+        started.append((args, stdin))
+        return botapi.Result(False, 1, error="тест: задача не запускается")
+    botapi.job_start = fake_job_start
+    await press("bk:go")
+    botapi.job_start = real_job_start
+    chk("восстановление: пароль — в stdin задачи и словом «pass», не аргументом",
+        started and started[0][0][:3] == ("backup", "restore", ENC) and started[0][0][-1] == "pass"
+        and started[0][1] == PW + "\n" and PW not in started[0][0], started)
+    fsm = await DP.storage.get_data(key=StorageKey(bot_id=BOT.id, chat_id=OWNER.id, user_id=OWNER.id))
+    chk("после запуска пароль в памяти бота не остаётся", PW not in json.dumps(fsm, ensure_ascii=False), fsm)
+    os.remove(ENC)
+    no_hourglass("Пароль бэкапов")
+
+    print("Подписка Xray")
+    XS = {"set": False, "site": "", "insecure": False, "title": "", "count": 0, "skipped": 0, "updated": 0, "checked": 0,
+          "error": "", "every": 6, "next": 0, "up": 0, "down": 0, "total": 0, "expire": 0}
+    xs_jobs = []
+
+    async def xs_call(*args, **kw):
+        if args[:3] == ("xray", "sub", "status"):
+            return botapi.Result(True, data=json.loads(json.dumps(XS)))
+        if args[:2] == ("xray", "status"):
+            return botapi.Result(True, log="  Версия    : 26.3.27", data={"installed": True, "up": False, "tags": ["sub_a_443"],
+                                                                         "sub": XS["set"], "balancer": "off", "outs": []})
+        return await real_call_(*args, **kw)
+
+    async def xs_job(*args, stdin=None):
+        xs_jobs.append((args, stdin))
+        return botapi.Result(False, 1, error="тест: задача не запускается")
+    botapi.call = xs_call
+    real_job_start = botapi.job_start
+    botapi.job_start = xs_job
+    text, buttons = screen(await press("xr"))
+    chk("Xray: кнопка «📡 Подписка» и подсказка", ("📡 Подписка", "xs") in buttons and "Подписка — серверы" in text, buttons)
+    text, buttons = screen(await press("xs"))
+    chk("подписки нет: что это, «➕ Задать адрес», назад в Xray",
+        "⚪️ Подписка не задана" in text and ("➕ Задать адрес", "xs:set") in buttons and ("◀️ Назад", "xr") in buttons
+        and not any(d in ("xs:upd", "xs:off") for _, d in buttons), [text, buttons])
+    await press("xs:set")
+    TOKEN = "https://sub.example.org/sub/SECRETTOKEN42"
+    text, _ = screen(await say("не адрес"))
+    chk("не адрес — переспрашивает", "Нужен адрес подписки" in text and not xs_jobs, text)
+    sent = await say(TOKEN)
+    said = LAST_SAID[0]
+    chk("адрес подписки: сообщение удалено, в awg2 — задачей, адрес через stdin, не аргументом",
+        said in SESSION.deleted and xs_jobs and xs_jobs[-1][0] == ("xray", "sub", "set") and xs_jobs[-1][1] == TOKEN + "\n",
+        xs_jobs)
+    chk("адреса подписки нет ни в одном сообщении бота",
+        not any("SECRETTOKEN42" in (getattr(m, "text", None) or "") for _, m in SESSION.sent), "")
+    await press("xs:set")
+    xs_jobs.clear()
+    sent = await say("http://plain.example.org/sub/HTTPTOKEN")
+    text, buttons = screen(sent)
+    chk("адрес по http — сперва предупреждение, задача не запущена", "http" in text and ("⚠️ Использовать http", "xs:http") in buttons
+        and not xs_jobs and LAST_SAID[0] in SESSION.deleted, [text, buttons])
+    await press("xs:http")
+    fsm = await DP.storage.get_data(key=StorageKey(bot_id=BOT.id, chat_id=OWNER.id, user_id=OWNER.id))
+    chk("подтвердил http — задача с insecure, адрес через stdin; в памяти бота не остался",
+        xs_jobs == [(("xray", "sub", "set", "insecure"), "http://plain.example.org/sub/HTTPTOKEN\n")]
+        and "HTTPTOKEN" not in json.dumps(fsm, ensure_ascii=False), [xs_jobs, fsm])
+    XS.update(set=True, site="sub.example.org", title="Мой <VPN>", count=4, skipped=1, updated=1791500000, every=12,
+              up=5 * 2 ** 30, down=5 * 2 ** 30, total=10 * 2 ** 30, expire=int(time.time()) + 86400,
+              error="Подписка не скачалась: сервер ответил ошибкой 404")
+    text, buttons = screen(await press("xs"))
+    chk("подписка есть: сайт, название (экранировано), серверов и пропущено, обновление, трафик и срок с ⚠️, ошибка",
+        "sub.example.org" in text and "Мой &lt;VPN&gt;" in text and "серверов 4 (пропущено 1)" in text
+        and "раз в 12 ч" in text and "Трафик: 10.0 ГБ из 10.0 ГБ ⚠️" in text and "Действует до" in text and "⚠️" in text
+        and "ответил ошибкой 404" in text and "SECRETTOKEN42" not in text, text)
+    chk("кнопки: обновить, сменить адрес, балансировщик (серверов несколько), убрать",
+        [d for _, d in buttons] == ["xs:upd", "xs:set", "xr:bal", "xs:off", "xr"], buttons)
+    xs_jobs.clear()
+    await press("xs:upd")
+    text, buttons = screen(await press("xs:off"))
+    chk("убрать — с подтверждением", ("🗑 Убрать", "xs:offok") in buttons and ("xray", "sub", "off") not in [j[0] for j in xs_jobs],
+        buttons)
+    await press("xs:offok")
+    chk("обновить и убрать — задачами", [j[0] for j in xs_jobs] == [("xray", "sub", "update"), ("xray", "sub", "off")], xs_jobs)
+    botapi.call = real_call_
+    botapi.job_start = real_job_start
+
+    print("Xray: проверка выходов (observatory)")
+    chk("кэш: смена настроек проверки — запись (кэш сбрасывается), get — чтение",
+        botapi._writes(("xray", "observatory", "interval", "30s")) and botapi._writes(("xray", "observatory", "url", "x"))
+        and not botapi._writes(("xray", "observatory", "get")))
+    OBS = {"balancer": "leastPing", "obs": {"on": True, "probeUrl": "https://www.google.com/generate_204",
+                                            "probeInterval": "1m", "enableConcurrency": False}}
+    obs_calls = []
+
+    async def obs_call(*args, **kw):
+        if args[:2] == ("xray", "status"):
+            return botapi.Result(True, data={"installed": True, "tags": ["a", "b"], "balancer": OBS["balancer"],
+                                             "obs": OBS["obs"]})
+        if args[:2] == ("xray", "observatory"):
+            obs_calls.append(args[2:])
+            return botapi.Result(True, log="  √ готово")
+        return await real_call_(*args, **kw)
+    botapi.call = obs_call
+    try:
+        text, buttons = screen(await press("xr:obs"))
+        chk("проверка выходов: URL, интервал, параллельно — кнопками",
+            "generate_204" in text and "Интервал: <b>1m</b>" in text and ("🔗 URL проверки", "xr:obsurl") in buttons
+            and ("⏱ Интервал", "xr:obsint") in buttons and ("⬜️ Параллельно", "xr:obsconc:on") in buttons, [text, buttons])
+        await press("xr:obsintset:30s")
+        await press("xr:obsintset:7s")
+        await press("xr:obsurlset:2")
+        await press("xr:obsurlset:9")
+        await press("xr:obsconc:on")
+        chk("интервал, URL из списка и параллельность — в awg2; чужие значения из старых кнопок — нет",
+            obs_calls == [("interval", "30s"), ("url", "http://cp.cloudflare.com/generate_204"), ("concurrency", "on")],
+            obs_calls)
+        await press("xr:obsurlask")
+        await say("ftp://bad")
+        text, _ = screen(await say("https://probe.example.org/204"))
+        chk("свой URL: не http(s) — повторный вопрос, http(s) — в awg2",
+            obs_calls[-1] == ("url", "https://probe.example.org/204"), [obs_calls, text])
+        OBS["balancer"] = "random"
+        text, buttons = screen(await press("xr:obs"))
+        chk("без leastPing/leastLoad — пояснение вместо настроек", "только при" in text
+            and not any(d == "xr:obsint" for _, d in buttons), text)
+    finally:
+        botapi.call = real_call_
+
+    print("Новое ядро: автосборка модуля и перезагрузка")
+    KC = {"kernel_gap": "", "kernel_new": "", "kernel_auto": True, "kernel_fix": "", "kernel_fix_why": ""}
+    k_real_data = al.api.data
+
+    async def k_data(*args, **kw):
+        if args[:1] == ("status",):
+            return {"version": "v1.2.66", "host": "vm1", "components": dict(KC), "server": {"exists": True, "up": True}}
+        return await k_real_data(*args, **kw)
+    al.api.data = k_data
+    kst = {}
+
+    def kmsgs(mark):
+        return [(m.text, [b.callback_data for row in (m.reply_markup.inline_keyboard if m.reply_markup else []) for b in row])
+                for n, m in SESSION.sent[mark:] if n == "SendMessage" and m.chat_id == 111 and "ядро" in (m.text or "")]
+
+    async def ktick():
+        mark = len(SESSION.sent)
+        await al.tick(BOT, kst)
+        return kmsgs(mark)
+    KC.update(kernel_gap="6.8.0-149-generic")
+    got = await ktick()
+    chk("ядро без модуля, автосборка включена — сразу не пишет: awg2 соберёт сам", not got, got)
+    KC.update(kernel_gap="", kernel_new="6.8.0-149-generic")
+    got = await ktick()
+    chk("модуль собран — одно напоминание перезагрузиться, с кнопкой «Перезагрузить»",
+        len(got) == 1 and "новое ядро 6.8.0-149-generic — модуль AWG к нему готов" in got[0][0]
+        and "Перезагрузи сервер, когда удобно" in got[0][0] and got[0][1] == ["srv:reboot"], got)
+    got = await ktick()
+    chk("повторно о том же ядре — молчит", not got, got)
+    text, buttons = screen(await press("srv:reboot"))
+    chk("кнопка ведёт к подтверждению перезагрузки, без перезагрузки сразу", ("♻️ Перезагрузить", "srv:rebootok") in buttons, buttons)
+    KC.update(kernel_new="")
+    got = await ktick()
+    chk("перезагрузились в новое ядро — молчит", not got and kst.get("kernel_new") == "", got)
+    KC.update(kernel_gap="6.8.0-150-generic", kernel_fix="fail",
+              kernel_fix_why="6.8.0-150-generic: сборка не удалась — socket.c:42:5: error: <b>implicit</b>")
+    got = await ktick()
+    chk("автосборка не справилась — сразу, с причиной (экранирована) и кнопками «Пересобрать» и «Модуль ядра»",
+        len(got) == 1 and "ядро 6.8.0-150-generic без модуля AWG" in got[0][0] and "Автосборка не справилась" in got[0][0]
+        and "&lt;b&gt;implicit" in got[0][0] and got[0][1] == ["mod:rebuild", "mod"], got)
+    got = await ktick()
+    chk("о том же ядре — один раз", not got, got)
+    KC.update(kernel_gap="6.8.0-151-generic", kernel_fix="", kernel_fix_why="")
+    await ktick()
+    kst["kernel_seen"]["at"] -= 4 * 3600
+    got = await ktick()
+    chk("автосборка молчит больше трёх часов — сообщает и без её отчёта", len(got) == 1 and "6.8.0-151-generic" in got[0][0]
+        and "Пересобери модуль заранее" in got[0][0], got)
+    KC.update(kernel_gap="6.8.0-152-generic", kernel_auto=False)
+    got = await ktick()
+    chk("старый awg2 без автосборки — сразу, как раньше", len(got) == 1 and "6.8.0-152-generic" in got[0][0], got)
+    KC.update(kernel_gap="", kernel_new="6.8.0-152-generic")
+    al.set_enabled("kernel", False)
+    got = await ktick()
+    chk("уведомление выключено — молчит", not got, got)
+    al.set_enabled("kernel", True)
+    al.api.data = k_real_data
 
     print("РФ напрямую, если туннель упал, куда идёт адрес")
     text, buttons = screen(await press("tun"))

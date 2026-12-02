@@ -856,6 +856,126 @@ const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2)
     } finally { await page.unroute(/\/api\/call$/); }
   });
 
+  await step("РФ мимо VPN: выключено, при «РФ напрямую» — подсказка; «Включить» — с вопросом; включено — сети и счётчик", async () => {
+    const ST = { enabled: false, active: false, nets: 0, updated: 0, src: "", error: "", blocked: 0, rudirect: true, home: false };
+    const ON = { enabled: true, active: true, nets: 8712, updated: 1790000000, src: "ipverse", error: "", blocked: 1234,
+      rudirect: false, home: true };
+    let st = ST;
+    await page.route(/\/api\/call$/, (route) => {
+      const b = JSON.parse(route.request().postData() || "{}");
+      const ok = (data) => route.fulfill({ contentType: "application/json", body: JSON.stringify({ ok: true, log: "", error: "", data }) });
+      if (b.args && b.args[0] === "rublock" && b.args[1] === "on") { st = ON; return ok(null); }
+      if (b.args && b.args[0] === "rublock" && b.args[1] === "status") return ok(st);
+      return route.continue();
+    });
+    try {
+      await nav("/server", "text=РФ мимо VPN");
+      await page.click("text=РФ мимо VPN");
+      await page.waitForSelector("[data-name=rublock-status] >> text=○ выключено");
+      await page.waitForSelector("[data-name=rublock-status] >> text=противоположный режим");
+      if (await page.locator("button:has-text('Обновить список')").count()) throw new Error("«Обновить список» при выключенном");
+      await page.click("button:has-text('Включить')");
+      await page.waitForSelector(".toast >> text=РФ мимо VPN включено");
+      const asked = (await page.evaluate(() => window.__log)).filter((l) => l.startsWith("confirm:Включить? Российские"));
+      if (!asked.length || !/мимо туннеля/.test(asked[0])) throw new Error("включение без подтверждения: " + JSON.stringify(asked));
+      await page.waitForSelector("[data-name=rublock-status] >> text=● включено");
+      await page.waitForSelector("[data-name=rublock-status] >> text=8 712");
+      await page.waitForSelector("[data-name=rublock-status] >> text=1 234 пакетов");
+      await page.waitForSelector("[data-name=rublock-status] >> text=Сервер в России");
+      await page.waitForSelector("button:has-text('Обновить список')");
+      await page.waitForSelector("button:has-text('Журнал')");
+    } finally { await page.unroute(/\/api\/call$/); }
+  });
+
+  await step("Почта: порт 25 — открыт, «Закрыть» сразу; закрыт — счётчик, «Открыть» — с вопросом", async () => {
+    let st = { enabled: false, active: false, dropped: 0 };
+    const calls = [];
+    await page.route(/\/api\/call$/, (route) => {
+      const b = JSON.parse(route.request().postData() || "{}");
+      const ok = (data) => route.fulfill({ contentType: "application/json", body: JSON.stringify({ ok: true, log: "", error: "", data }) });
+      if (b.args && b.args[0] === "smtpblock") {
+        calls.push(b.args.join(" "));
+        if (b.args[1] === "on") { st = { enabled: true, active: true, dropped: 56789 }; return ok(null); }
+        if (b.args[1] === "off") { st = { enabled: false, active: false, dropped: 0 }; return ok(null); }
+        return ok(st);
+      }
+      return route.continue();
+    });
+    try {
+      await nav("/server", "text=Почта: порт 25");
+      await page.click("text=Почта: порт 25");
+      await page.waitForSelector("[data-name=smtpblock-status] >> text=○ открыт");
+      await page.click("button:has-text('Закрыть порт 25')");
+      await page.waitForSelector(".toast >> text=Порт 25 закрыт");
+      await page.waitForSelector("[data-name=smtpblock-status] >> text=● закрыт для клиентов");
+      await page.waitForSelector("[data-name=smtpblock-status] >> text=56 789 попыток");
+      const before = (await page.evaluate(() => window.__log)).length;
+      await page.click("button:has-text('Открыть порт 25')");
+      await page.waitForSelector(".toast >> text=Порт 25 открыт");
+      const asked = (await page.evaluate(() => window.__log)).slice(before).filter((l) => l.startsWith("confirm:Открыть порт 25?"));
+      if (!asked.length) throw new Error("открытие без подтверждения");
+      await page.waitForSelector("[data-name=smtpblock-status] >> text=○ открыт");
+      if (!calls.includes("smtpblock on") || !calls.includes("smtpblock off")) throw new Error("вызовы: " + JSON.stringify(calls));
+    } finally { await page.unroute(/\/api\/call$/); }
+  });
+
+  await step("подписка Xray: адрес — задачей через stdin, не аргументом; http — с вопросом; состояние и кнопки", async () => {
+    let st = { set: false, site: "", insecure: false, title: "", count: 0, skipped: 0, updated: 0, checked: 0, error: "",
+      every: 6, next: 0, up: 0, down: 0, total: 0, expire: 0 };
+    const jobsSeen = [];
+    const ok = (data) => ({ contentType: "application/json", body: JSON.stringify({ ok: true, log: "", error: "", data }) });
+    await page.route(/\/api\/call$/, (route) => {
+      const b = JSON.parse(route.request().postData() || "{}");
+      if (b.args && b.args[0] === "xray" && b.args[1] === "sub") return route.fulfill(ok(st));
+      return route.continue();
+    });
+    await page.route("**/api/job", (r) => {
+      jobsSeen.push(JSON.parse(r.request().postData() || "{}"));
+      r.fulfill({ contentType: "application/json", body: JSON.stringify({ ok: true, data: { id: "fakesub" } }) });
+    });
+    await page.route("**/api/job/status", (r) => r.fulfill({ contentType: "application/json", body: JSON.stringify({ ok: true, data:
+      { state: "done", log: "√ Подписка: серверов 4\n", offset: 1, ok: true, data: null } }) }));
+    try {
+      await nav("/tunnels/xray/sub", "[data-name=xray-sub] >> text=не задана");
+      const inp = "input[aria-label='Адрес подписки']";
+      await page.fill(inp, "не адрес");
+      await expectAlert("Нужен адрес подписки", () => page.click("button:has-text('Задать подписку')"));
+      if (jobsSeen.length) throw new Error("не адрес — задача всё равно запущена");
+      await page.fill(inp, " https://sub.example.org/sub/SECRETTOKEN42 ");
+      await page.press(inp, "Enter");
+      await page.waitForSelector(".jobhead .pill.ok");
+      const j = jobsSeen[0] || {};
+      if (JSON.stringify(j.args) !== JSON.stringify(["xray", "sub", "set"]) || j.stdin !== "https://sub.example.org/sub/SECRETTOKEN42\n")
+        throw new Error("задача: " + JSON.stringify(j));
+      await nav("/tunnels/xray/sub", "[data-name=xray-sub]");
+      if (await page.inputValue(inp) !== "") throw new Error("адрес остался в поле");
+      await page.fill(inp, "http://plain.example.org/sub/HTTPTOKEN");
+      await page.click("button:has-text('Задать подписку')");
+      await page.waitForSelector(".jobhead .pill.ok");
+      const asked = (await page.evaluate(() => window.__log)).filter((l) => l.startsWith("confirm:Адрес по http"));
+      const j2 = jobsSeen[1] || {};
+      if (!asked.length || JSON.stringify(j2.args) !== JSON.stringify(["xray", "sub", "set", "insecure"])) throw new Error("http: " + JSON.stringify([asked, j2]));
+      st = Object.assign(st, { set: true, site: "sub.example.org", title: "Мой VPN", count: 4, skipped: 1, updated: 1790000000,
+        every: 12, up: 5 * 2 ** 30, down: 5 * 2 ** 30, total: 10 * 2 ** 30, expire: Math.floor(Date.now() / 1000) + 86400,
+        error: "Подписка не скачалась: сервер ответил ошибкой 404" });
+      await nav("/tunnels/xray/sub", "[data-name=xray-sub] >> text=sub.example.org · Мой VPN");
+      await page.waitForSelector("[data-name=xray-sub] >> text=4 (пропущено 1)");
+      await page.waitForSelector("[data-name=xray-sub] >> text=раз в 12 ч");
+      await page.waitForSelector("[data-name=xray-sub] .warn >> text=ошибкой 404");
+      await page.waitForSelector("[data-name=xray-sub] span.warn >> text=/ГБ из/");
+      if ((await page.textContent("#app")).includes("SECRETTOKEN42")) throw new Error("адрес подписки на экране");
+      await page.click("button:has-text('Обновить сейчас')");
+      await page.waitForSelector(".jobhead .pill.ok");
+      await nav("/tunnels/xray/sub", "[data-name=xray-sub]");
+      await page.click("button:has-text('Убрать')");
+      await page.waitForSelector(".jobhead .pill.ok");
+      const asked2 = (await page.evaluate(() => window.__log)).filter((l) => l.startsWith("confirm:Убрать подписку?"));
+      const seq = jobsSeen.map((x) => (x.args || []).join(" "));
+      if (!asked2.length || seq[2] !== "xray sub update" || seq[3] !== "xray sub off") throw new Error("задачи: " + JSON.stringify(seq));
+    } finally {
+      await page.unroute(/\/api\/call$/); await page.unroute("**/api/job"); await page.unroute("**/api/job/status");
+    }
+  });
 
   // ── РФ напрямую, если туннель упал, куда идёт адрес ──
   const fake = (data) => ({ contentType: "application/json", body: JSON.stringify({ ok: true, log: "", error: "", data }) });
@@ -1053,8 +1173,12 @@ const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2)
     const fake = async (r) => {
       const body = r.request().postData() || "";
       if (body.includes('["warp","status"]')) return r.fulfill({ contentType: "application/json", body: JSON.stringify({
-        ok: true, rc: 0, data: { backend: "wg", configured: true, up: true, scout: "0.13.2" }, log: "  Туннель : ● WARP FRA\n" }) });
-      if (body.includes('"scout-update"')) sent.push(body);
+        ok: true, rc: 0, data: { backend: "wg", configured: true, up: true, scout: "0.13.2", health: true, autopilot: false,
+          country: "DE", obfs: "Jc 6 · Jmin 10 · Jmax 50 · I1" }, log: "  Туннель : ● WARP FRA\n" }) });
+      if (body.includes('"scout-update"') || body.includes('"autopilot"') || body.includes('"obfs"')) {
+        sent.push(body);
+        if (body.includes('"autopilot"')) return r.fulfill({ contentType: "application/json", body: JSON.stringify({ ok: true, rc: 0, data: null, log: "" }) });
+      }
       return r.continue();
     };
     await page.route("**/api/**", fake);
@@ -1066,9 +1190,20 @@ const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2)
       if (del < 0 || !/Обновить скаут/.test(order[del + 1] || "")) throw new Error("кнопки: " + order.join(" | "));
       await page.waitForSelector("text=сейчас 0.13.2");
       await shot("31b-warp-scout");
+      // Автопилот: переключатель с страной поиска в подписи → «warp autopilot on»
+      await page.waitForSelector("[data-name=warp-autopilot] >> text=в стране DE");
+      await page.click("[data-name=warp-autopilot] .item");
+      await page.waitForFunction(() => document.querySelector("[data-name=warp-autopilot] .switch.on"));
+      if (!sent.some((b) => b.includes('["warp","autopilot","on"]'))) throw new Error("автопилот не ушёл в awg2: " + sent.join(" "));
+      // Экран endpoint: текущая обфускация и «Подобрать обфускацию» (страна пустая → auto)
+      await nav("/tunnels/warp/endpoint", R + "[data-name=warp-obfs] >> text=Jc 6 · Jmin 10 · Jmax 50");
+      await page.click("button:has-text('Подобрать обфускацию')");
+      await page.waitForFunction(() => /Подбор обфускации WARP/.test(document.body.textContent));
+      if (!sent.some((b) => b.includes('["warp","obfs","auto"]'))) throw new Error("подбор не ушёл в awg2: " + sent.join(" "));
+      await nav("/tunnels/warp", R + "button:has-text('Обновить скаут')");
       await page.click("button:has-text('Обновить скаут')");
       await page.waitForFunction(() => /Обновление warpscout/.test(document.body.textContent));
-      if (!sent.length) throw new Error("обновление не ушло в awg2");
+      if (!sent.some((b) => b.includes("scout-update"))) throw new Error("обновление не ушло в awg2");
     } finally {
       await page.unroute("**/api/**", fake);
     }
@@ -1470,6 +1605,60 @@ const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2)
     await page.waitForSelector("text=Архив не распаковался");
     await page.waitForSelector("text=это не архив tar.gz");
   });
+  const BPW = "S3cret-pass!", bkey = `${sandboxRoot}/var/lib/awg2/backup.key`;
+  await step("пароль бэкапов: плохой — отказ; задан — файл в чат зашифрован; убран", async () => {
+    await nav("/backup", "[data-name=backup-key]");
+    await page.waitForSelector("[data-name=backup-key] >> text=не задан");
+    const inp = "[data-name=backup-key] input[aria-label='Пароль бэкапов']";
+    const inp2 = "[data-name=backup-key] input[aria-label='Пароль бэкапов ещё раз']";
+    await page.fill(inp, "short1");
+    await page.fill(inp2, "short1");
+    await expectAlert("от 8 до 128", () => page.click("[data-name=backup-key] button:has-text('Задать')"));
+    await page.fill(inp, BPW);
+    await page.fill(inp2, BPW + "x");
+    await expectAlert("Пароли не совпадают", () => page.click("[data-name=backup-key] button:has-text('Задать')"));
+    if (fs.existsSync(bkey)) throw new Error("плохой пароль записан");
+    await page.fill(inp2, BPW);
+    await page.press(inp2, "Enter");
+    await page.waitForSelector(".toast >> text=Пароль задан");
+    await page.waitForSelector("[data-name=backup-key] >> text=задан");
+    if (fs.readFileSync(bkey, "utf8") !== BPW + "\n") throw new Error("пароль не записан");
+    if (await page.inputValue(inp) !== "" || await page.inputValue(inp2) !== "") throw new Error("пароль остался в поле");
+    await page.click("button:has-text('Создать')");
+    await page.waitForSelector("text=Зашифрован паролем бэкапов", { timeout: 90000 });
+    await nav("/backup", "[data-name=backup-key]");
+    await page.click("[data-name=backup-key] button:has-text('Убрать пароль')");
+    await page.waitForSelector(".toast >> text=Пароль убран");
+    const asked = (await page.evaluate(() => window.__log)).filter((l) => l.startsWith("confirm:Убрать пароль?"));
+    if (!asked.length) throw new Error("убрать — без подтверждения");
+    if (fs.existsSync(bkey)) throw new Error("пароль не убран");
+    await page.waitForSelector("[data-name=backup-key] >> text=не задан");
+  });
+  await step("зашифрованный бэкап с телефона: пароль спрашивается, неверный — причина, верный — восстановление", async () => {
+    const dir = `${sandboxRoot}/awg_backup`;
+    const archive = fs.readdirSync(dir).find((f) => f.endsWith(".tar.gz"));
+    const enc = `${sandboxRoot}/phone-backup.tar.gz.enc`;
+    require("child_process").execFileSync("openssl", ["enc", "-aes-256-cbc", "-pbkdf2", "-iter", "200000", "-md", "sha256",
+      "-salt", "-in", `${dir}/${archive}`, "-out", enc, "-pass", "pass:" + BPW]);
+    await nav("/backup", "[data-name=backup-key]");
+    await page.setInputFiles("input[type=file]", enc);
+    await page.waitForURL(/#\/backup\/restore$/);
+    await page.waitForSelector("[data-name=backup-pass] >> text=Бэкап зашифрован");
+    const inp = "[data-name=backup-pass] input[type=password]";
+    await page.fill(inp, "wrong-password");
+    await page.click("[data-name=backup-pass] button:has-text('Открыть')");
+    await page.waitForSelector("[data-name=backup-pass] >> text=не подходит");
+    await page.fill(inp, BPW);
+    await page.press(inp, "Enter");
+    await page.waitForSelector("[data-name=backup-inspect] >> text=Клиентов");
+    await page.waitForSelector("[data-name=backup-inspect] >> text=🔐");
+    await shot("45b-restore-enc");
+    await page.click("button:has-text('Восстановить')");
+    await page.waitForSelector("h1:has-text('Восстановление из бэкапа') + .jobhead .pill.ok", { timeout: 90000 });
+    // eslint-disable-next-line no-undef
+    const left = await page.evaluate(() => JSON.stringify(S.restore));
+    if ((left || "").includes(BPW)) throw new Error("пароль остался в памяти страницы: " + left);
+  });
 
   // ── Обновление ──
   // Главная сама заглядывает в канал — v9.9.9 может быть уже известна
@@ -1651,10 +1840,17 @@ const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2)
       // Сводку обфускатора бот держит в кэше — профиль WARP появился мимо awg2
       await page.waitForTimeout(CACHE_WAIT);
       await nav("/wgobf", R + ".rchips button[data-v=warp]");
+      // Туннель выхода выключен — сразу вопрос «включить?»; работают exit-ноды — «выключить их и включить WARP».
+      // Здесь — «Нет»: выход сохранён, туннели как были
+      await page.evaluate(() => { window.Telegram.WebApp.showConfirm = (t, cb) => { window.__log.push("confirm:" + t); cb(false); }; });
       await page.click(".rchips button[data-v=warp]");
       await page.waitForSelector(".toast >> text=через WARP");
+      await page.waitForFunction(() => window.__log.some((l) => l.startsWith("confirm:WARP выключен — клиенты пока идут напрямую. "
+        + "Сейчас работает Exit-ноды WG, а одновременно — только один туннель.")));
       await page.waitForSelector(R + ".rchips button[data-v=warp].on");
       await page.waitForSelector("text=WARP выключен — клиенты пока идут напрямую");
+      await page.waitForSelector("button:has-text('Включить WARP')");
+      if (!await page.locator(R + ".rchips button[data-v=exits]").count()) throw new Error("exit-ноды пропали после «Нет»");
       await page.waitForSelector("[data-name=ob1] >> text=через WARP");
       await nav("/wgobf/client/ob1", "[data-name=wgobf-status]");
       await page.waitForSelector("[data-name=wgobf-status] >> text=WARP выключен — пока напрямую");
@@ -1675,7 +1871,10 @@ const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2)
       await page.waitForSelector(".toast >> text=напрямую");
       await page.waitForSelector(R + ".rchips button[data-v=direct].on");
       await nav("/wgobf/client/ob1", R + "[data-name=wgobf-client-route] button[data-v=direct].on");
-    } finally { fs.unlinkSync(warpConf); }
+    } finally {
+      fs.unlinkSync(warpConf);
+      await page.evaluate(() => { window.Telegram.WebApp.showConfirm = (t, cb) => { window.__log.push("confirm:" + t); cb(true); }; });
+    }
   });
   await step("обфускатор: клиент и комплект", async () => {
     await nav("/wgobf/add", "input");
@@ -1712,6 +1911,81 @@ const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2)
     await nav("/wgobf", "[data-name=kn2]");
     if (await page.locator("[data-name=kn1]").count()) throw new Error("старое имя осталось в списке");
     await rename("kn2", "kn1");
+  });
+  await step("обфускатор: ссылка установки — только для AWG Manager: браузер видит подсказку, curl скрипта не получает, архив — один раз", async () => {
+    const make = async () => {
+      await nav("/wgobf/client/kn1", "text=Ссылка для Keenetic");
+      await page.click("button:has-text('Ссылка установки')");
+      await page.waitForSelector("[data-name=install-url]");
+      const url = (await page.textContent("[data-name=install-url]")).trim();
+      if (!new RegExp("^https://127\\.0\\.0\\.1:" + port + "/api/install/[A-Za-z0-9_-]{32}$").test(url)) throw new Error("ссылка: " + url);
+      const box = await page.textContent("[data-name=wgobf-install-link]");
+      if (/curl|sudo bash/.test(box) || !box.includes("Ссылка установки Phobos")) throw new Error("карточка ссылки: " + box);
+      return url;
+    };
+    const url = await make();
+    await shot("51d-wgobf-install-link");
+    const p2 = await ctx.newPage();
+    await p2.goto(url);
+    await p2.waitForSelector("text=Установка клиента kn1");
+    if (await p2.locator("text=PrivateKey").count()) throw new Error("конфиг в браузере");
+    await p2.close();
+    const curl = { headers: { "User-Agent": "curl/8.5.0" } };
+    let r = await ctx.request.get(url, curl);
+    if (r.status() !== 404 || (await r.text()).includes("#!/bin/bash")) throw new Error("curl получил скрипт: " + r.status());
+    // AWG Manager: …/package.tar.gz; предпросмотр Telegram ссылку не тратит
+    r = await ctx.request.get(url + "/package.tar.gz", { headers: { "User-Agent": "TelegramBot (like TwitterBot)" } });
+    if (r.status() !== 404) throw new Error("предпросмотр получил архив: " + r.status());
+    r = await ctx.request.get(url + "/package.tar.gz", { headers: { "User-Agent": "Go-http-client/1.1" } });
+    const tar = require("zlib").gunzipSync(await r.body()).toString("latin1");
+    if (r.status() !== 200 || tar.slice(0, 8) !== "kn1.conf" || !tar.includes("[instance]") || !tar.includes("idle-timeout = ")
+      || tar.includes("#!/bin/bash")) throw new Error("архив: " + r.status() + " " + tar.slice(0, 120));
+    r = await ctx.request.get(url + "/package.tar.gz", { headers: { "User-Agent": "Go-http-client/1.1" } });
+    if (r.status() !== 404) throw new Error("архив отдан второй раз: " + r.status());
+    // Уже сработала — «Отозвать» не ошибка («HTTP 200»), а честное «уже не действует»
+    await page.click("[data-name=wgobf-install-link] button:has-text('Отозвать')");
+    await page.waitForSelector(".toast >> text=Ссылка уже не действует");
+    if (await page.locator("text=HTTP 200").count()) throw new Error("ошибка HTTP 200 при отзыве");
+    // Отозвать живую
+    const url3 = await make();
+    await page.click("[data-name=wgobf-install-link] button:has-text('Отозвать')");
+    await page.waitForSelector(".toast >> text=Ссылка отозвана");
+    r = await ctx.request.get(url3 + "/package.tar.gz", { headers: { "User-Agent": "Go-http-client/1.1" } });
+    if (r.status() !== 404) throw new Error("отозванная ссылка работает");
+  });
+  await step("обфускатор: профили — список, IPv6 без IPv6 у сервера, max-dummy основного, профиль клиента, новый профиль", async () => {
+    await nav("/wgobf", "[data-name=preset-media]");
+    await page.waitForSelector("[data-name=preset-main]");
+    await page.waitForSelector("[data-name=wgobf-ipv6] >> text=нет IPv6");
+    if (await page.locator("[data-name=wgobf-ipv6] button").count()) throw new Error("кнопка IPv6 без IPv6 у сервера");
+    await shot("52-wgobf-presets");
+    await nav("/wgobf/preset/main", "[data-name=preset-dummy]");
+    await page.fill("[data-name=preset-dummy]", "40");
+    await page.click("button:has-text('Сохранить')");
+    await page.waitForSelector(".toast >> text=max-dummy 40");
+    await nav("/wgobf/preset/main", "[data-name=preset-dummy]");
+    if (await page.inputValue("[data-name=preset-dummy]") !== "40") throw new Error("max-dummy не сохранился");
+    await nav("/wgobf/client/kn1", "[data-name=wgobf-client-preset]");
+    await page.click("[data-name=wgobf-client-preset] button:has-text('media')");
+    await page.waitForSelector(".toast >> text=новый комплект готов");
+    await page.waitForSelector("[data-name=wgobf-status] >> text=media");
+    await page.waitForSelector("pre >> text=masking = MEDIA");
+    await page.waitForSelector("pre >> text=obfuscate-bytes = 16");
+    await shot("52b-wgobf-client-preset");
+    await nav("/wgobf", "[data-name=kn1]");
+    await page.waitForSelector("[data-name=kn1] >> text=профиль media");
+    await nav("/wgobf/preset-add", "[data-name=preset-name]");
+    await page.fill("[data-name=preset-name]", "stun2");
+    await page.click(".seg button:has-text('STUN')");
+    await page.click("button:has-text('Создать')");
+    await page.waitForSelector("button:has-text('Профиль stun2')", { timeout: 60000 });
+    await page.click("button:has-text('Профиль stun2')");
+    await page.waitForSelector("[data-name=preset-info] >> text=ClusterM");
+    await page.click("button:has-text('Удалить профиль')");
+    await page.waitForSelector(".toast >> text=Профиль stun2 удалён");
+    await nav("/wgobf", "[data-name=preset-main]");
+    if (await page.locator("[data-name=preset-stun2]").count()) throw new Error("удалённый профиль в списке");
+    await nav("/wgobf/client/kn1", "text=Ссылка для Keenetic");
   });
   await step("обфускатор: удалить клиента", async () => {
     await page.click("button:has-text('Удалить клиента')");
@@ -1992,7 +2266,7 @@ const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2)
         + "/server/vkblock /server/entries /tunnels/rudirect /tunnels/fail /diag/route /diag/route/alice "
         + "/server/params /server/proto /tunnels /tunnels/cascade /tunnels/cascade/add /tunnels/dns /tunnels/dns/manual /tunnels/exits "
         + "/tunnels/exits/add /tunnels/tun2socks /tunnels/warp /tunnels/warp/clients /tunnels/warp/endpoint /tunnels/warp/import "
-        + "/tunnels/warp/key /tunnels/xray /tunnels/xray/add /tunnels/xray/clients /update /wgobf /wgobf/add /wgobf/client/ob1").split(" ");
+        + "/tunnels/warp/key /tunnels/xray /tunnels/xray/add /tunnels/xray/clients /tunnels/xray/observatory /tunnels/xray/observatory/url /update /wgobf /wgobf/add /wgobf/client/ob1 /wgobf/preset/main /wgobf/preset/media /wgobf/preset-add").split(" ");
       const bad = [];
       for (const [skin, w, hgt] of [["toolza", 390, 844], ["cards", 390, 844], ["toolza", 320, 640]]) {
         const c = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: w, height: hgt } });
