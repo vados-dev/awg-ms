@@ -3,6 +3,11 @@
 #shopt -s extglob
 #export LC_ALL=C
 
+#-> Colors:
+_c() { [ $# == 0 ] && printf "\e[0m" || printf "$1" | sed 's/\(.\)/\1;/g;s/\([SDIUFNHT]\)/2\1/g;s/\([KRGYBMCW]\)/3\1/g;s/\([krgybmcw]\)/4\1/g;y/SDIUFNHTsdiufnhtKRGYBMCWkrgybmcw/12345789123457890123456701234567/;s/^\(.*\);$/\\e[\1m/g'; }
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then cecho() { printf "$(_c "$1")%b\033[0m\n" "$2"; }; ok_color() { cecho Gs "$*"; }; err_color() { cecho Rs "$*"; }; else cecho() { printf '%b\n' "$2"; }; ok_color() { echo "$*"; }; err_color() { echo "$*"; }; fi
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then cprintf() { printf "$(_c "$1")%b" "$2"; }; else cprintf() { printf '%b' "$2"; }; fi
+
 #-> Dynamic vars:
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 SELF_DIR="$(dirname "${SELF}")"
@@ -28,22 +33,31 @@ KERNEL_VERSION="$(uname -r)"
 MOD_BRANCH="${mod_branch}"
 LOCAL_BUILD=0
 NONINTERACTIVE=0
-awg_quick="awg31-quick"
+#-> Переопределение бинарника awg (да любого другого).
+#awg="${AWG_IF:-awg31}"
+#awg() { [ -f "$(which $awg)" ] >&2 || die "$awg not found"; $awg "$@"; }
+#awg_quick="${awg}-quick"
+firewall="firewalld"
 
 # Common functions
-cmd()  { printf '  [\033[1;33m✨\033[0m]\033[1m %s \033[0m\n' "$*" >&2; "$@"; }
-log()  { printf ' \033[1;34m 📋 INFO:\033[0;8m [%s] - %s.\033[0m\n' "$PROGRAM" "$*"; }
-warn() { printf ' \033[1;33m ⚡ WARN:\033[0;1m [%s] - %s.\033[0m\n' "$PROGRAM" "$*" >&2; }
-err()  { printf ' \033[0;31m ⚫ ERROR:\033[0;1m [%s] - %s!\033[0m\n' "$PROGRAM" "$*" >&2; }
-die()  { printf ' \033[1;31m ❌ CRITICAL:\033[0;1m [%s] - %s!\033[0m\n' "$PROGRAM" "$*" >&2; exit 1; }
+LINE='━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━'
+hdr() { cecho sB ${LINE}; cecho sW "  $*"; cecho sB ${LINE}; }
+ok_box() { cecho sG ${LINE}; cecho sW "  $*"; cecho sG ${LINE}; }
+answer_box() { cecho sY " ⚡ $*"; }
+cmd() { cecho sY "[✨]#: $(printf '%q ' "$@")" >&2; }
+ok() { local rc="$?" m="${1:-}"; [ -z "$m" ] && m="rc=${rc}"; [ "$rc" -eq 0 ] && ok_color " √ $m" || err_color " ✘ $m"; return "$rc"; }
+log()  { cecho sB " 📋 INFO: [$me_name] - $*."; }
+warn() { cprintf sY " ⚡ WARN:" >&2; cprintf sW " [$me_name] - $*." >&2; printf '\n' >&2; }
+err()  { cprintf R  " ⚫ ERROR:" >&2; cprintf sW " [$me_name] - $*!" >&2; printf '\n' >&2; }
+die()  { cprintf sR " ❌ CRITICAL: [$me_name] - $*!" >&2; printf '\n' >&2; exit 1; }
+prompt_yn() { local d="${2,,}"; [ "$d" = "y" ] && cprintf sW "$1 [Y/n]: " || cprintf sW "$1 [y/N]: "; }
 
 [ "$(id -u)" -eq 0 ] || die "Запускайте от root."
 
-#-> Переопределение бинарника awg (да любого другого).
-awg="${AWG_IF:-awg31}"
-#awg() { [ -f "$(which $awg)" ] >&2 || die "$awg not found"; $awg "$@"; }
-
 os_type="";
+
+#awg() { cmd ${awg}; }
+#awg_quick() { cmd ${awg_quick}; }
 
 os_supported() {
     # shellcheck disable=SC1091
@@ -112,6 +126,53 @@ write_client_conf() {
 readonly -f write_client_conf
 export -f write_client_conf
 
+components_deps() {
+    if [[ "$os_type" == "deb" ]]; then
+      need_cmds git:git make:build-essential gcc:build-essential dkms:dkms pkg-config:pkg-config \
+        || return 1
+      dpkg -s libmnl-dev &>/dev/null || apt_install libmnl-dev >/dev/null 2>&1 || { err "Не ставится libmnl-dev"; return 1; }
+    else
+      dnf_install libmnl-devel
+    fi
+}
+readonly -f components_deps
+export -f components_deps
+
+server_start_new() {
+  awg-quick down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
+  awg_up_diag || return 1
+  if [[ "$firewall" == "firewalld" ]]; then
+    warn "Не забудьте открыть порт $S_PORT/udp в firewalld!"
+  else
+    ufw_open "$S_PORT/udp" AmneziaWG
+    ufw_forward_accept
+  fi
+  setup_autostart
+  expire_install
+  web_vpn_changed
+  log_info "сервер создан: AWG $S_PROTO, профиль $S_PROFILE, порт $S_PORT"
+}
+readonly -f server_start_new
+export -f server_start_new
+
+conf_uplink() {
+  [[ -f "$SERVER_CONF" ]] || return 1
+#  sed -nE 's/^PostUp *=.*POSTROUTING -s [^ ]+ -o ([^ ]+) -j MASQUERADE.*/\1/p' "$SERVER_CONF" | head -1 | grep .
+}
+readonly -f conf_uplink
+export -f conf_uplink
+
+proto_why() {  # версия
+  local key=HeaderProtectionKey fam
+  [[ "$1" == 3.1 ]] && key=RandomTrailers
+  command -v ${awg} &>/dev/null || { echo components; return 0; }
+  grep -qa "$key" "$(command -v ${awg})" || { echo tools; return 0; }
+  fam=$(tag_family "$(mod_tag)")
+  if [[ -n "$fam" ]] && [[ "$fam" == 2.0 || ( "$1" == 3.1 && "$fam" == 3.0 ) ]]; then echo module; return 0; fi
+  echo check
+}
+readonly -f proto_why
+export -f proto_why
 
 # /etc/profile.d/custom-compat.sh[scriptname-compat.sh] — оверлей apt → pm для dnf-систем.
 # Подключается через BASH_ENV=/etc/profile.d/custom-compat.sh (см. /etc/environment).

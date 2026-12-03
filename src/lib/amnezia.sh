@@ -71,7 +71,7 @@ _amnezia_proto() {  # каталог
 # есть; components — нет awg/awg-quick; proto — модуль не умеет версию.
 amnezia_blockers() {  # [версия]
   server_exists && echo server
-  { command -v awg && command -v ${awg_quick}; } &>/dev/null || { echo components; return 0; }
+  { command -v awg && command -v awg-quick; } &>/dev/null || { echo components; return 0; }
   local rc=0
   if [[ "${1:-2.0}" == 3* ]]; then
     proto_supported "$1" || rc=$?
@@ -136,7 +136,7 @@ amnezia_migrate() {
   S_PORT="$port"
   if ! server_start_new || ! _amnezia_up_ok "$port"; then
     err "${AWG_IF} не поднялся — возвращаю Amnezia"
-    ${awg_quick} down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
+    awg-quick down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
     systemctl disable ${awg_quick}@${AWG_IF} &>/dev/null || true
     rm -f "$SERVER_CONF"
     _amnezia_back "$c" "$restart" && ok "Amnezia снова работает ($c)"
@@ -163,7 +163,7 @@ amnezia_revert() {
   if server_exists; then
     # Клиенты, созданные в Тулзе после переноса, остаются в бэкапе
     backup_create >/dev/null 2>&1 && info "Бэкап сервера Тулзы — в $BACKUP_DIR"
-    ${awg_quick} down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
+    awg-quick down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
     systemctl disable ${awg_quick}@${AWG_IF} &>/dev/null || true
     rm -f "$SERVER_CONF"
   fi

@@ -14,11 +14,13 @@ AWG_CONF_DIR="/etc/VPN/configs/${AWG_IF}"
 CLIENT_DIR="${AWG_CONF_DIR}/clients"                 # клиенты: /root/<имя>_awg2.conf | _awg3.conf
 AUTOSTART_DROPIN="/etc/systemd/system/awg31-quick@${AWG_IF}.service.d"
 MODULES_LOAD_FILE="/etc/modules-load.d/amneziawg.conf"
+KMODS_DIR="/lib/modules"             # модули и заголовки ядер (build) — по ядру в каталоге
+DKMS_DIR="/var/lib/dkms"             # сборки DKMS и их журналы (make.log)
 SYSCTL_FORWARD_FILE="/etc/sysctl.d/97-amneziawg.conf"  #99-awg2.conf
 
 # Компоненты собираются из исходников апстрима через git + DKMS.
 MOD_REPO="https://github.com/vados-dev/amneziawg-linux-kernel-module-vds.git"
-TOOLS_REPO="https://github.com/amnezia-vpn/amneziawg-tools.git"
+TOOLS_REPO="https://github.com/vados-dev/amneziawg-tools-vds.git"
 MOD_NAME="amneziawg"
 MOD_DKMS_VER="3.1.20261113-02-vds"               # апстрим держит 1.0.0 во всех тегах
 MOD_SRC_DIR="/usr/src/${MOD_NAME}-${MOD_DKMS_VER}"
@@ -26,6 +28,10 @@ MOD_TAG_FILE="$STATE_DIR/module_tag"
 TOOLS_TAG_FILE="$STATE_DIR/tools_tag"
 MOD_BACKUP_DIR="/var/backups/awg-mod"
 MOD_LOG="/var/log/awg-mod-update.log"
+# Автосборка модуля под новые ядра: итог последней попытки, отметка «включена»
+# (и «жива» — для сторожа таймера), повтор неудачи с теми же ядрами — через 6 ч
+KFIX_STATE="$STATE_DIR/kernel-fix"; KFIX_ON="$STATE_DIR/kernel-fix.on"; KFIX_HEAL="$STATE_DIR/kernel-fix.heal"
+KFIX_TIMER="awg2-kernel-fix.timer" KFIX_RETRY=21600
 MOD_FALLBACK_TAG="v3.1.20260906-vds"   # сборка с 6.1.0-7-amd64 (2026-09-06) — последняя, которая работала на всех ядрах Debian 12/13 и Ubuntu 24.04/24.10
 TOOLS_FALLBACK_TAG="v3.1.20260812-vds" # сборка с 6.1.0-7-amd64 (2026-08-12) — последняя, которая работала на всех ядрах Debian 12/13 и Ubuntu 24.04/24.10
 UPSTREAM_CACHE="$STATE_DIR/upstream_tags"
@@ -61,6 +67,11 @@ _real_home() {
   echo "${home:-/root}"
 }
 BACKUP_DIR="$(_real_home)/awg_backup"
+# Пароль бэкапов: им шифруются файлы, которые уходят с сервера (бот, панель).
+# Число итераций в файле не хранится — расшифровка на компьютере берёт его из README
+BACKUP_KEY="$STATE_DIR/backup.key"           # пароль, первая строка; 600
+BACKUP_OUT="$STATE_DIR/backup-out"           # файлы на выдачу: забравший удаляет
+BACKUP_ENC_ITER=200000
 
 # ── Туннели ───────────────────────────────────────────────
 # Номера таблиц маршрутизации — общие для всех версий awg2.
@@ -70,6 +81,7 @@ XRAY_TABLE=201
 EXITS_TABLE=202
 EXITS_TABLE_BASE=210
 EXITS_TABLE_MAX=249
+RT_LOCAL_PRIO=80        # «к клиентам VPN — по main»: раньше РФ-правил (85, 90) и таблиц туннелей
 
 WARP_IF="${WARP_IFACE:-warp0}"
 WARP_DIR="/etc/wgcf"
@@ -82,9 +94,17 @@ WARP_BACKEND_FILE="/etc/awg-warp-backend"
 WARP_AUTOSTART_SCRIPT="$WARP_DIR/warp-autostart.sh"
 WARP_HEALTH_SCRIPT="/usr/local/bin/awg-warp-healthcheck.sh"
 WARP_HEALTH_LOG="/var/log/awg-warp-health.log"
+WARP_HEALTH_FAILS="/tmp/awg-warp-fails"     # провалов подряд
+WARP_HEALTH_RETRY="/tmp/awg-warp-retry"     # попыток вернуть WARP после отказа
 WARPSCOUT_BIN="/usr/local/bin/warpscout"
 WARPSCOUT_DIR="/etc/warpscout"
 WARPSCOUT_ACCOUNT="$WARPSCOUT_DIR/warpscout-account.json"
+WARPSCOUT_FOUND="$WARPSCOUT_DIR/found.conf"      # конфиг лучшего узла от сканера (-conf), до переноса в профиль
+WARP_SCOUT_COUNTRY="$WARP_DIR/scout-country"     # страна последнего поиска узла: её держит и автопилот
+WARP_AUTOPILOT="$WARP_DIR/autopilot"             # есть файл — автопилот: WARP молчит — сначала другой узел
+WARP_AUTOPILOT_LAST="/tmp/awg-warp-autopilot"    # время последней попытки автопилота (не чаще раза в 30 минут)
+WARP_AUTOPILOT_GAP=1800
+WARP_JUNK_TIME=600                               # перебор параметров find-junk — не дольше, секунд
 USQUE_DIR="/etc/usque"
 USQUE_CONF="$USQUE_DIR/config.json"
 USQUE_BIN="/usr/local/bin/usque"
@@ -130,6 +150,12 @@ XRAY_ROUTING_UNIT="awg-xray-routing.service"
 XRAY_CHECK_HINT="проверь ссылку выхода: она могла устареть или сервер выхода недоступен — «Диагностика» покажет, какой выход не отвечает"
 XRAY_ROUTING_SCRIPT="/usr/local/bin/awg2-xray-routing.sh"
 XRAY_RUGEO_URL="https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download"
+# Подписка Xray: адрес и состояние (адрес — секрет, в нём ключ доступа), имена серверов
+XRAY_SUB_CONF="$XRAY_DIR/sub.conf"; XRAY_SUB_LIST="$XRAY_DIR/sub.list"; XRAY_SUB_TIMER="awg-xray-sub.timer"
+# Клиент подписки представляется v2rayN: так панели (3x-ui, Marzban, Remnawave)
+# отдают список ссылками; ответ больше 2 МБ — не подписка; без заголовка
+# profile-update-interval — раз в 6 часов
+XRAY_SUB_UA="v2rayN/7.0" XRAY_SUB_MAX=2097152 XRAY_SUB_EVERY=6
 
 T2S_BIN="/usr/local/bin/tun2socks"
 T2S_DIR="/etc/tun2socks"
@@ -177,6 +203,16 @@ WGOBF_UNIT="awg-wgobf.service"
 WGOBF_CLIENTS="/root/wgobf"
 WGOBF_TAG="awg-wgobf"
 WGOBF_MTU=1380
+# Профили обфускации с MEDIA или obfuscate-bytes — форк wg-obfuscator из
+# Phobos (GPL-3.0; github.com/Ground-Zerro/Phobos): собирается из
+# закреплённого коммита, качается только его каталог src/phobos-obfuscator
+WGOBF_PH_REPO="https://github.com/Ground-Zerro/Phobos.git"
+WGOBF_PH_COMMIT="22aedefda053062dc58c036072d2da6e216d5a34"
+WGOBF_PH_SRC="src/phobos-obfuscator"
+WGOBF_PH_VERSION="1.4.1"
+WGOBF_PH_BIN="$WGOBF_LIB/phobos-obfuscator"
+WGOBF_PRESETS_MAX=8            # профилей сверх основного
+WGOBF_BUNDLE_V=3               # формат комплекта клиента: старее — пересобирается при показе
 
 # ── Telegram-бот ──────────────────────────────────────────
 BOT_CONF="/etc/awg-bot.conf"
@@ -249,6 +285,24 @@ RUDIRECT_SRCS="https://raw.githubusercontent.com/ipverse/rir-ip/master/country/r
 # Настоящий список: ~8700 сетей, ~45 млн адресов IPv4. Короче или уже — оборван,
 # шире — подменён: прежний не заменяют. Своих записей — не больше 500
 RUDIRECT_MIN=2000 RUDIRECT_MINADDR=20000000 RUDIRECT_MAX4=134217728 RUDIRECT_USER_MAX=500
+
+# ── РФ мимо VPN (клиенты не ходят через сервер в сети России) ──
+# Список и его проверка — те же, что у «РФ напрямую» (RUDIRECT_SRCS и границы)
+RUBLOCK_DIR="$STATE_DIR/rublock"             # список и состояние
+RUBLOCK_CONF="$RUBLOCK_DIR/rublock.conf"     # ON, UPDATED, ERROR, ENTRIES, SRC
+RUBLOCK_SCRIPT="/usr/local/bin/awg2-rublock"
+RUBLOCK_LOG="/var/log/awg2-rublock.log"
+RUBLOCK_SET="awg2-rublock" RUBLOCK_TAG="awg2-rublock"
+# Метка «RB» в тех же старших битах, что у «РФ напрямую»; правило — «prohibit»
+# раньше и его, и туннелей: клиенту сразу отказ (ICMP), а не ожидание
+RUBLOCK_MARK="0x52420000/0xffff0000" RUBLOCK_PRIO=85
+RUBLOCK_UNIT="awg2-rublock.service" RUBLOCK_TIMER="awg2-rublock-update.timer"
+
+# ── Почта: исходящий SMTP (порт 25) клиентов закрыт ──
+SMTPBLOCK_FLAG="$STATE_DIR/smtpblock"        # есть файл — включено
+SMTPBLOCK_SCRIPT="/usr/local/bin/awg2-smtpblock"
+SMTPBLOCK_TAG="awg2-smtpblock"
+SMTPBLOCK_UNIT="awg2-smtpblock.service" SMTPBLOCK_TIMER="awg2-smtpblock-heal.timer"
 
 # ── Если туннель упал (режим на каждый туннель: напрямую или блокировать) ──
 TUNFAIL_CONF="/etc/awg2/tunnel-fail.conf"    # warp=block, xray=direct… (нет строки — direct)

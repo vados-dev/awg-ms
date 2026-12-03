@@ -111,7 +111,7 @@ do_install() {
     fi
   fi
 
-  if [[ -d "/lib/modules/$running/build" ]]; then
+  if [[ -d "$KMODS_DIR/$running/build" ]]; then
     cur=$(mod_tag)
     tag=$(resolve_tag mod)
     if [[ "${cur#≈}" == "$tag" ]] && mod_built_for "$running"; then
@@ -202,14 +202,14 @@ awg_diagnose_up() {
 
 awg_up_diag() {
   local out rc=0
-  out=$(${awg_quick} up "$SERVER_CONF" 2>&1) || rc=$?
+  out=$(awg-quick up "$SERVER_CONF" 2>&1) || rc=$?
   if (( rc != 0 )) && [[ "$out" == *"already exists"* ]] && iface_up; then
-    ${awg_quick} down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
-    rc=0; out=$(${awg_quick}${awg_quick} up "$SERVER_CONF" 2>&1) || rc=$?
+    awg-quick down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
+    rc=0; out=$(awg-quick up "$SERVER_CONF" 2>&1) || rc=$?
   fi
   (( rc == 0 )) && { log_info "$AWG_IF поднят"; return 0; }
-  log_err "${awg_quick} up rc=$rc: $(tr '\n' ';' <<< "$out")"
-  echo -e "  ${D}── ${awg_quick} up ──${N}"
+  log_err "awg-quick up rc=$rc: $(tr '\n' ';' <<< "$out")"
+  echo -e "  ${D}── awg-quick up ──${N}"
   sed 's/^/  │ /' <<< "$out"
   awg_diagnose_up "$out"
   return "$rc"
@@ -297,7 +297,7 @@ conf_uplink_sync() {  # [force]
   [[ "${1:-}" != force ]] && ip link show "$old" &>/dev/null && return 1
   if iface_up; then
     up=1
-    ${awg_quick} down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
+    awg-quick down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
   fi
   sed -i -E "/^Post(Up|Down) *=/ s#(POSTROUTING -s [^ ]+ -o )${old//./\\.}( -j MASQUERADE)#\1$dev\2#g" "$SERVER_CONF" \
     && [[ "$(conf_uplink)" == "$dev" ]] || rc=1
@@ -346,7 +346,7 @@ server_write() {
 
 # Поднять созданный сервер, открыть порт, включить автозапуск.
 server_start_new() {
-  ${awg_quick} down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
+  awg-quick down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
   awg_up_diag || return 1
   ufw_open "$S_PORT/udp" AmneziaWG
   ufw_forward_accept
@@ -693,8 +693,8 @@ server_reboot() {
 # ── Перезапуск и ремонт ───────────────────────────────────
 do_restart() {
   server_exists || { err "Сервер не создан"; return 1; }
-  info "Перезапуск $AWG_IF..."
-  server_restart && ok "$AWG_IF перезапущен"
+  info "Перезапуск ${AWG_IF}..."
+  server_restart && ok "${AWG_IF} перезапущен"
 }
 
 REPAIR_ISSUES=0 REPAIR_FIXED=0
@@ -707,8 +707,13 @@ _fixed() { REPAIR_FIXED=$((REPAIR_FIXED + 1)); ok "$1"; }
 # ufw с MANAGE_BUILTINS=yes или iptables -F, и обфускатор остаётся без NAT.
 _repair_firewall() {
   local p st on=0 what tag
-  for what in AWG обфускатора; do
+  local presets=()
+  wgobf_installed && mapfile -t presets < <(wgobf_presets)
+  for what in AWG обфускатора ${presets[@]+"${presets[@]/#/p:}"}; do
     if [[ "$what" == AWG ]]; then server_exists || continue; p=$(server_port); tag=AmneziaWG
+    elif [[ "$what" == p:* ]]; then
+      _wgobf_preset "${what#p:}" || continue
+      p="$PP_PORT"; tag=$(_wgobf_preset_tag "${what#p:}"); what="профиля ${what#p:}"
     else wgobf_installed || continue; p=$(wgobf_get PORT); tag="$WGOBF_TAG"; fi
     st=$(ufw_port_state "$p/udp")
     case "$st" in
@@ -1108,7 +1113,7 @@ server_reset() {
   server_exists || { info "Сервер не создан"; return 0; }
   auto_backup reset || warn "Авто-бэкап не удался"
   tunnels_panic_reset quiet
-  ${awg_quick} down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
+  awg-quick down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
   rm -f "$SERVER_CONF" "$SERVER_CONF".bak.* "$SERVER_CONF".pre_* "$CLIENT_DIR"/*_awg[23].conf
   rm -f "$TRAFFIC_DB" "$TRAFFIC_DB.lock"
   ufw_delete_matching AmneziaWG

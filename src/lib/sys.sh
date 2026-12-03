@@ -23,25 +23,16 @@ os_supported() {
   local major="${OS_VER%%.*}"
   case "$OS_ID" in
     ubuntu)
-      os_type="deb"
-      [[ -z "$OS_VER" ]] && return 0
       [[ "$major" =~ ^[0-9]+$ ]] && (( major >= 24 )) && return 0
       echo "$OS_LABEL — нужна Ubuntu 24.04 или новее"
       ;;
     debian)
-      os_type="deb"
       # testing/sid живут без VERSION_ID — это заведомо новее 12
       [[ -z "$OS_VER" ]] && return 0
       [[ "$major" =~ ^[0-9]+$ ]] && (( major >= 12 )) && return 0
       echo "$OS_LABEL — нужен Debian 12 или новее"
       ;;
-    centos)
-      os_type="rhel"
-      [[ -z "$OS_VER" ]] && return 0
-      [[ "$major" =~ ^[0-9]+$ ]] && (( major >= 9 )) && return 0
-      echo "$OS_LABEL — нужен Centos 9 или новее"
-      ;;
-    *) echo "$OS_LABEL — поддерживаются только Centos 9+, Ubuntu 24.04+ и Debian 12+" ;;
+    *) echo "$OS_LABEL — поддерживаются только Ubuntu 24.04+ и Debian 12+" ;;
   esac
   return 1
 }
@@ -101,18 +92,18 @@ headers_candidates() {
 # Ставит заголовки под ядро $1. 0 — каталог build для него появился.
 ensure_headers() {
   local k="$1" pkg
-  [[ -d "/lib/modules/$k/build" ]] && return 0
+  [[ -d "$KMODS_DIR/$k/build" ]] && return 0
   while read -r pkg; do
     apt_install "$pkg" >/dev/null 2>&1 || continue
-    [[ -d "/lib/modules/$k/build" ]] && return 0
+    [[ -d "$KMODS_DIR/$k/build" ]] && return 0
   done < <(headers_candidates "$k")
-  [[ -d "/lib/modules/$k/build" ]]
+  [[ -d "$KMODS_DIR/$k/build" ]]
 }
 
 # Установленные ядра (есть vmlinuz), от старых к новым — по версии, не по алфавиту.
 installed_kernels() {
   local k
-  for k in /lib/modules/*/; do
+  for k in "$KMODS_DIR"/*/; do
     k=${k%/}; k=${k##*/}
     [[ -e "/boot/vmlinuz-$k" ]] && echo "$k"
   done | sort -V
@@ -130,6 +121,7 @@ unit_enabled() { systemctl is-enabled --quiet "$1" 2>/dev/null; }
 write_unit() {
   write_file "/etc/systemd/system/$1" 644 && systemctl daemon-reload
 }
+unit_file_exists() { [[ -f "/etc/systemd/system/$1" ]]; }
 
 # Таймер в состоянии «active (elapsed)» больше не сработает никогда, хотя
 # is-active отвечает «active». Так глох таймер сроков и лимитов (v1.2.0-1.2.2):
@@ -215,6 +207,15 @@ ipt_del_grep() {
   done < <(iptables-save -t "$t" 2>/dev/null | grep -E -- "^-A .*${re}" || true)
 }
 
+# То же для ip6tables; ip6tables нет — нечего и снимать.
+ip6t_del_tagged() {
+  local t="$1" re="--comment \"?${2}" rule
+  command -v ip6tables &>/dev/null || return 0
+  while IFS= read -r rule; do
+    printf '%s\n' "${rule/#-A /-D }" | xargs ip6tables -t "$t" 2>/dev/null || true
+  done < <(ip6tables-save -t "$t" 2>/dev/null | grep -E -- "^-A .*${re}" || true)
+}
+
 # ── UFW ───────────────────────────────────────────────────
 # LC_ALL=C: ufw переводит вывод («Состояние: активен») — на русской локали
 # Тулза считала бы его выключенным и не открывала бы ни один порт.
@@ -227,12 +228,15 @@ ufw_allow() {  # порт/протокол комментарий
 
 # Порт в UFW одним вызовом ufw (он на Python — каждый вызов ~0,1-0,3 с):
 # off — UFW нет или выключен, open — разрешающее правило на порт есть, closed — нет
-ufw_port_state() {  # порт/протокол, как пишет ufw status: 51820/udp
+# Второй аргумент — уже полученный вывод ufw_status_text: несколько портов — один вызов ufw.
+ufw_port_state() {  # порт/протокол, как пишет ufw status: 51820/udp [вывод ufw status]
   local out
-  command -v ufw &>/dev/null && out=$(LC_ALL=C ufw status 2>/dev/null) \
-    && grep -qiE '^Status:[[:space:]]*active' <<< "$out" || { echo off; return 0; }
+  if (( $# > 1 )); then out="$2"; else out=$(ufw_status_text); fi
+  grep -qiE '^Status:[[:space:]]*active' <<< "$out" || { echo off; return 0; }
   if grep -qE "^$1[[:space:]]+ALLOW" <<< "$out"; then echo open; else echo closed; fi
 }
+
+ufw_status_text() { command -v ufw &>/dev/null && LC_ALL=C ufw status 2>/dev/null; return 0; }
 
 # Открыть порт службы с сообщением; UFW выключен — молча ничего.
 ufw_open() {  # порт/протокол комментарий

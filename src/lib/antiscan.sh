@@ -198,7 +198,7 @@ _antiscan_rule_down() {  # iptables|ip6tables набор
 
 # Выше нашего правила можно только то, что сканер не пропускает: DROP и
 # REJECT (порт WireGuard обфускатора) и правила для своих интерфейсов Тулзы
-# (ACCEPT DNS с awg0) — их трафик и так не из внешних сетей.
+# (ACCEPT DNS с ${AWG_IF}) — их трафик и так не из внешних сетей.
 _antiscan_rule_first() {  # iptables|ip6tables
   "$1" -S INPUT 2>/dev/null | awk -v tag="$ANTISCAN_TAG" -v own=" $OWN_IFACES lo " '
     $1 != "-A" { next }

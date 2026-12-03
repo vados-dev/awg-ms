@@ -295,6 +295,8 @@ helpers_refresh() {
   # Исходник модуля в DKMS поставила прежняя версия: без правки автосборка
   # DKMS при обновлении ядра (Ubuntu 7.0.0-38) упала бы
   _mod_src_patch "$MOD_SRC_DIR"
+  # Автосборка модуля под новые ядра — и у тех, у кого модуль стоял до неё
+  kfix_install &>/dev/null || true
   if [[ -f "$WARP_AUTOSTART_SCRIPT" ]]; then
     emit_script "$WARP_AUTOSTART_SCRIPT" 'warp_wg_bringup' \
       WARP_CONF WARP_IF WARP_TABLE WARP_PEERS "${RT_FUNCS[@]}" warp_awg_params warp_wg_bringup
@@ -305,8 +307,9 @@ helpers_refresh() {
   [[ -f "$USQUE_UP_HOOK" ]] && _usque_write &>/dev/null
   if [[ -f "$DNS_PROXY_STATE" ]]; then
     _dns_emit_helpers &>/dev/null
-    # Прежние версии ставили блок DoT в FORWARD ниже ACCEPT — он не работал
-    iface_up && { dns_rules_down; dns_rules_up; }
+    # Прежние версии ставили блок DoT в FORWARD ниже ACCEPT — он не работал;
+    # перехват на wgobf0 (WG + обфускатор) — с v1.2.64
+    iface_up && { dns_rules_down; dns_rules_up; dns_ufw_allow; }
   fi
   if (( $(cascade_count) )); then
     _cascade_persist && cascade_apply_all
@@ -319,6 +322,8 @@ helpers_refresh() {
   fi
   antiscan_on && _antiscan_emit &>/dev/null
   vkblock_on && _vkblock_emit &>/dev/null
+  rublock_on && _rublock_emit &>/dev/null
+  smtpblock_on && _smtpblock_emit &>/dev/null
   rudirect_on && _rudirect_emit &>/dev/null
   tunfail_any_block && _tunfail_emit &>/dev/null
   # Маршруты Xray: с v1.2.0 перед inbound tun нет NAT (свой выход клиенту)
@@ -327,8 +332,19 @@ helpers_refresh() {
   # готовый конфиг сразу, а не при следующем «Включить»
   [[ -f "$XRAY_CONF" ]] && py xray-compat "$XRAY_CONF"
   # Xray прежних версий жил во временных юнитах и перезагрузку не переживал
-  [[ -f "$XRAY_STATE" && ! -f "/etc/systemd/system/$XRAY_UNIT" ]] && ! xray_is_up && rm -f "$XRAY_STATE"
+  [[ -f "$XRAY_STATE" ]] && ! unit_file_exists "$XRAY_UNIT" && ! xray_is_up && rm -f "$XRAY_STATE"
+  # С v1.2.70 у юнитов маршрутов Xray и его tun2socks — условие самого Xray:
+  # юниты заново (режим — по юниту tun2socks), упавший без Xray — не «failed»
+  if unit_file_exists "$XRAY_ROUTING_UNIT"; then
+    _xray_write_units "$(unit_file_exists "$XRAY_TUN_UNIT" && echo tun2socks || echo native)" &>/dev/null
+    [[ -f "$XRAY_STATE" ]] || systemctl reset-failed "$XRAY_ROUTING_UNIT" &>/dev/null
+  fi
   wgobf_installed && _wgobf_write_service_files
+  # С v1.2.72 клиенты в туннеле видят соседей: правило «к клиентам — по main»
+  # ставит подъём туннеля, а уже работающему — сразу
+  if grep -qE "lookup [0-9]+\$" <<< "$(ip rule show 2>/dev/null)"; then
+    rt_local_rule "$(server_net 2>/dev/null)" "$(wgobf_get NET 2>/dev/null)"
+  fi
   # Веб-панель: скрипт правила доступа и его запуск в юните — до старта панели
   if web_installed; then _web_fw_emit && web_write_unit; fi
   echo "$stamp" > "$mark"

@@ -36,7 +36,17 @@ _api_usage() { err "Использование: awg2 api $*"; return 2; }
 
 # stdin читается только командами, которым он нужен: иначе вызов из
 # скрипта с открытым, но пустым stdin ждал бы его конца вечно.
-_api_wants_stdin() { [[ "$1 ${2:-}" == "exits add" || "$1 ${2:-}" == "warp import" ]]; }
+_api_wants_stdin() {
+  case "$1 ${2:-}" in
+    "exits add"|"warp import") return 0 ;;
+    # Пароль бэкапа — только когда его явно передают словом «pass»
+    "backup inspect"|"backup restore") [[ " ${*:3} " == *" pass "* ]] ;;
+    "backup key") [[ "${3:-}" == set ]] ;;
+    # Адрес подписки — секрет: через stdin, не в аргументах (их видно в ps)
+    "xray sub") [[ "${3:-}" == set ]] ;;
+    *) return 1 ;;
+  esac
+}
 _api_stdin() {
   (( API_STDIN_READ )) && return 0
   API_STDIN_READ=1
@@ -95,6 +105,10 @@ _api_status() {
     _kv components.tools_update "$(tools_update_available)"
     _kv components.reboot "$(reboot_reason)"
     _kv components.kernel_gap "$(kernel_gap_line)"
+    _kv components.kernel_new "$(kernel_ready_new)"
+    _kv components.kernel_auto:b "$(_b kfix_on)"
+    _kv components.kernel_fix "$(kfix_failed && echo fail)"
+    _kv components.kernel_fix_why "$(kfix_failed && _kfix_get WHY)"
     _kv server.exists:b "$(_b server_exists)"
     if server_exists; then
       _kv server.up:b "$(_b iface_up)"
@@ -222,6 +236,8 @@ _api_module() {
         _kv module_latest "$(upstream_latest mod)"; _kv tools_latest "$(upstream_latest tools)"
         _kv reboot "$(reboot_reason)"; _kv secure_boot:b "$(_b secure_boot_on)"
         _kv kernel_gap "$(kernel_gap_line)"
+        _kv kernel_new "$(kernel_ready_new)"; _kv kernel_auto:b "$(_b kfix_on)"
+        _kv kernel_fix "$(kfix_failed && echo fail)"; _kv kernel_fix_why "$(kfix_failed && _kfix_get WHY)"
         _kv backups:n "$(mod_backups | grep -c . || true)"
       } | api_obj
       components_report ;;
@@ -242,13 +258,15 @@ _api_module() {
     all) components_update_flow ;;
     reload) mod_reload ;;
     rebuild) mod_rebuild_all ;;
+    # Таймер: ядро без модуля — заголовки и сборка (force — без паузы после неудачи)
+    autofix) mod_autofix "${1:-}" ;;
     backups)
       while IFS= read -r f; do printf '%s\t%s\t%s\n' "$f" "${f##*/}" "$(stat -c %Y "$f")"; done < <(mod_backups) \
         | api_rows path name time:n ;;
     rollback)
       [[ -n "${1:-}" ]] || { _api_usage "module rollback ФАЙЛ"; return; }
       mod_rollback "$1" ;;
-    *) _api_usage "module report|check|tags|update [ТЕГ] [force]|tools [force]|all|reload|rebuild|backups|rollback ФАЙЛ" ;;
+    *) _api_usage "module report|check|tags|update [ТЕГ] [force]|tools [force]|all|reload|rebuild|autofix [force]|backups|rollback ФАЙЛ" ;;
   esac
 }
 
@@ -480,18 +498,43 @@ _api_backup() {
           "$(stat -c %Y "$p")" "$(du -sb "$p" 2>/dev/null | cut -f1)"
       done < <(_restore_list) | api_rows path name full:b time:n size:n ;;
     inspect)
-      [[ -n "${1:-}" ]] || { _api_usage "backup inspect ПУТЬ"; return; }
-      _restore_prepare "$1" || return 1
-      { _kv clients:n "$(find "$RESTORE_SRC" -maxdepth 1 -name '*_awg[23].conf' | grep -c . || true)"
+      [[ -n "${1:-}" ]] || { _api_usage "backup inspect ПУТЬ [pass] (pass — пароль в stdin)"; return; }
+      _api_backup_pass "$@"
+      _restore_prepare "$1" || return $?
+      { _kv encrypted:b "$(_b backup_encrypted "$1")"
+        _kv clients:n "$(find "$RESTORE_SRC" -maxdepth 1 -name '*_awg[23].conf' | grep -c . || true)"
         _kv wgobf:b "$(_b test -d "$RESTORE_SRC/wgobf/etc")"
         _kv tunnels:b "$(_b test -f "$RESTORE_SRC/tunnels.tar.gz")"
         _kv warp:b "$(_b test -d "$RESTORE_SRC/warp")"
         _kv meta:f "$RESTORE_SRC/backup_meta.txt"; } | api_obj ;;
     restore)
-      [[ -n "${1:-}" ]] || { _api_usage "backup restore ПУТЬ [wgobf] [tunnels]"; return; }
+      [[ -n "${1:-}" ]] || { _api_usage "backup restore ПУТЬ [wgobf] [tunnels] [pass] (pass — пароль в stdin)"; return; }
+      _api_backup_pass "$@"
       backup_restore "$@" ;;
-    *) _api_usage "backup create [auto [ХРАНИТЬ]]|list|inspect ПУТЬ|restore ПУТЬ [wgobf] [tunnels]" ;;
+    pack)
+      [[ -n "${1:-}" ]] || { _api_usage "backup pack ПУТЬ"; return; }
+      backup_pack "$1" || return 1
+      { _kv path "$PACK_PATH"; _kv name "${PACK_PATH##*/}"; _kv size:n "$(stat -c %s "$PACK_PATH")"
+        _kv encrypted:b "$PACK_ENC"; } | api_obj ;;
+    key)
+      case "${1:-}" in
+        ""|status) { _kv set:b "$(_b backup_key_on)"; _kv iter:n "$BACKUP_ENC_ITER"; } | api_obj ;;
+        set) _api_stdin; backup_key_set < "$API_IN" ;;
+        clear) backup_key_clear ;;
+        *) _api_usage "backup key [status]|set (пароль — stdin)|clear" ;;
+      esac ;;
+    *) _api_usage "backup create [auto [ХРАНИТЬ]]|list|inspect ПУТЬ [pass]|restore ПУТЬ [wgobf] [tunnels] [pass]|pack ПУТЬ|key [status|set|clear]" ;;
   esac
+}
+
+# Пароль к зашифрованному бэкапу — первой строкой stdin, если среди слов
+# команды есть «pass» (без него stdin не читается: вызов из скрипта с
+# открытым stdin ждал бы его конца)
+_api_backup_pass() {  # слова команды
+  [[ " ${*:2} " == *" pass "* ]] || return 0
+  _api_stdin
+  [[ -s "$API_IN" ]] && RESTORE_PASS="$API_IN"
+  return 0
 }
 
 # ── Туннели ───────────────────────────────────────────────
@@ -558,7 +601,11 @@ _api_warp() {
         _kv hs:n "$(if [[ "$be" == wg ]]; then _n awk 'NR == 1 {print $2}' < <("$(warp_tool)" show "$WARP_IF" latest-handshakes 2>/dev/null); else echo 0; fi)"
         _kv rx:n "$(_n cat "/sys/class/net/$WARP_IF/statistics/rx_bytes")"
         _kv tx:n "$(_n cat "/sys/class/net/$WARP_IF/statistics/tx_bytes")"
-        _kv scout "$([[ -x "$WARPSCOUT_BIN" ]] && _warpscout_version)"; } | api_obj
+        _kv scout "$([[ -x "$WARPSCOUT_BIN" ]] && _warpscout_version)"
+        # Обфускация AmneziaWG в профиле (wg), автопилот и страна поиска узла
+        _kv obfs "$([[ "$be" == wg ]] && warp_obfs_line)"
+        _kv autopilot:b "$(_b test -f "$WARP_AUTOPILOT")"
+        _kv country "$(cat "$WARP_SCOUT_COUNTRY" 2>/dev/null)"; } | api_obj
       warp_status ;;
     install) if [[ "$be" == wg ]]; then warp_wg_install; else warp_usque_install; fi ;;
     up) warp_up ;;
@@ -588,12 +635,14 @@ _api_warp() {
       [[ -s "$API_IN" ]] || { err "Профиль wgcf-profile.conf передаётся через stdin"; return 1; }
       warp_import < "$API_IN" ;;
     endpoint) warp_endpoint_best "${1:-}" ;;
+    obfs) warp_obfs_find "${1:-auto}" ;;
+    autopilot) warp_autopilot "${1:-}" ;;
     scout-update) warpscout_update ;;
     backend)
       [[ "${1:-}" =~ ^(wg|usque)$ ]] || { _api_usage "warp backend wg|usque"; return; }
       warp_set_backend "$1" ;;
     remove) warp_uninstall ;;
-    *) _api_usage "warp status|install|up|down|restart|probe [ping]|health on|off|license КЛЮЧ|import (stdin)|endpoint [СТРАНА]|scout-update|backend wg|usque|remove" ;;
+    *) _api_usage "warp status|install|up|down|restart|probe [ping]|health on|off|license КЛЮЧ|import (stdin)|endpoint [СТРАНА|auto]|obfs [СТРАНА|auto]|autopilot on|off|scout-update|backend wg|usque|remove" ;;
   esac
 }
 
@@ -608,11 +657,13 @@ _api_xray() {
         _kv tags:j "$(xray_tags | py json-list)"
         _kv balancer "$(xray_installed && py xray-balancer-get "$XRAY_CONF" 2>/dev/null || echo off)"
         _kv main "$(xray_installed && py xray-main-get "$XRAY_CONF" 2>/dev/null)"
+        _kv obs:j "$(xray_installed && py xray-observatory-get "$XRAY_CONF" 2>/dev/null || echo '{}')"
         _kv per_client:b "$(xray_installed && _b xray_tun_supported || echo 0)"
         _kv clients:j "$(xray_client_outs | py json-rows name ip out)"
         # Выходы для карточек: протокол, защита, транспорт, адрес
-        _kv outs:j "$({ xray_installed && py xray-outs "$XRAY_CONF" 2>/dev/null; } | py json-rows tag proto sec net host port:n)"
-        _kv ru:b "$(_b xray_ru_on)"; _kv fail "$(xray_fail)"; } | api_obj
+        _kv outs:j "$({ xray_installed && py xray-outs "$XRAY_CONF" "$XRAY_SUB_LIST" 2>/dev/null; } \
+                      | py json-rows tag proto sec net host port:n name)"
+        _kv ru:b "$(_b xray_ru_on)"; _kv fail "$(xray_fail)"; _kv sub:b "$(_b xray_sub_on)"; } | api_obj
       xray_status ;;
     # Трафик через выход работающего Xray (бот: выход отвалился на ходу).
     # up — Xray и маршруты клиентов работают; ok — ответ через SOCKS Xray
@@ -633,6 +684,16 @@ _api_xray() {
         || { _api_usage "xray balancer random|roundRobin|leastPing|leastLoad|off"; return; }
       xray_installed || { err "Xray не установлен"; return 1; }
       xray_balancer "$1" ;;
+    # Observatory: url|interval|concurrency — только при leastPing/leastLoad
+    observatory)
+      xray_installed || { err "Xray не установлен"; return 1; }
+      case "${1:-}" in
+        ""|get) { _kv obs:j "$(py xray-observatory-get "$XRAY_CONF")"; } | api_obj ;;
+        url|interval|concurrency)
+          [[ -n "${2:-}" ]] || { _api_usage "xray observatory url|interval|concurrency ЗНАЧЕНИЕ"; return; }
+          xray_observatory "$1" "$2" ;;
+        *) _api_usage "xray observatory get|url URL|interval 10s|15s|30s|1m|2m|concurrency on|off" ;;
+      esac ;;
     main)
       [[ -n "${1:-}" ]] || { _api_usage "xray main ТЕГ"; return; }
       xray_main_set "$1" ;;
@@ -646,10 +707,37 @@ _api_xray() {
       [[ "${1:-}" =~ ^(on|off)$ ]] || { _api_usage "xray ru on|off"; return; }
       xray_ru_set "$1" ;;
     ru-update) xray_ru_update ;;
+    sub) _api_xray_sub "$@" ;;
     diag) xray_diagnose ;;
     fix) xray_fix ;;
     remove) xray_uninstall ;;
-    *) _api_usage "xray status|probe|install|add ССЫЛКА|del ТЕГ|balancer СТРАТЕГИЯ|main ТЕГ|client ИМЯ ТЕГ|default|up|down|restart|ru on|off|ru-update|diag|fix|remove" ;;
+    *) _api_usage "xray status|probe|install|add ССЫЛКА|del ТЕГ|balancer СТРАТЕГИЯ|observatory …|main ТЕГ|client ИМЯ ТЕГ|default|up|down|restart|ru on|off|ru-update|sub …|diag|fix|remove" ;;
+  esac
+}
+
+# Подписка Xray. set — адрес первой строкой stdin; insecure — согласие на http
+_api_xray_sub() {
+  local a="${1:-status}" url=""
+  shift || true
+  case "$a" in
+    status)
+      local upd every; upd=$(_xsub_num UPDATED); every=$(xray_sub_every)
+      { _kv set:b "$(_b xray_sub_on)"; _kv site "$(xray_sub_on && xray_sub_site)"
+        _kv insecure:b "$( [[ "$(_xsub_get INSECURE)" == 1 ]] && echo 1 || echo 0)"
+        _kv title "$(_xsub_get TITLE)"; _kv count:n "$(_xsub_num COUNT)"; _kv skipped:n "$(_xsub_num SKIPPED)"
+        _kv updated:n "$upd"; _kv checked:n "$(_xsub_num CHECKED)"; _kv error "$(_xsub_get ERROR)"
+        _kv every:n "$every"; _kv next:n "$( (( upd )) && echo $(( upd + every * 3600 )) || echo 0)"
+        _kv up:n "$(_xsub_num UP)"; _kv down:n "$(_xsub_num DOWN)"; _kv total:n "$(_xsub_num TOTAL)"
+        _kv expire:n "$(_xsub_num EXPIRE)"; } | api_obj ;;
+    set)
+      _api_stdin
+      IFS= read -r url < "$API_IN" || true
+      url="${url%$'\r'}"; url="${url#"${url%%[![:space:]]*}"}"; url="${url%"${url##*[![:space:]]}"}"
+      [[ -n "$url" ]] || { err "Адрес подписки передаётся первой строкой stdin"; return 1; }
+      xray_sub_set "$url" "${1:-}" ;;
+    update) xray_sub_update "${1:-}" ;;
+    off) xray_sub_off ;;
+    *) _api_usage "xray sub [status]|set [insecure] (адрес — stdin)|update|off" ;;
   esac
 }
 
@@ -822,11 +910,12 @@ _api_dns() {
 }
 
 _api_wgobf() {
-  local a="${1:-}" name dir f dump now pub ip hs rx tx u=""
+  local a="${1:-}" name dir f dump now pub ip hs rx tx u="" uout=""
   shift || true
   case "$a" in
     status)
-      wgobf_installed && u=$(ufw_port_state "$(wgobf_get PORT)/udp")
+      # ufw медленный (Python) — один вызов на все порты
+      wgobf_installed && { uout=$(ufw_status_text); u=$(ufw_port_state "$(wgobf_get PORT)/udp" "$uout"); }
       { _kv installed:b "$(_b wgobf_installed)"; _kv running:b "$(_b wgobf_running)"
         _kv version "$WGOBF_VERSION"
         if wgobf_installed; then
@@ -842,23 +931,42 @@ _api_wgobf() {
           _kv xray_tags:j "$({ xray_installed && xray_tun_supported && xray_tags; } | py json-list)"
           _kv exits "$(if [[ -z "$(exits_nodes)" ]]; then echo none; elif exits_is_up; then echo up; else echo off; fi)"
           _kv exit_nodes:j "$(exits_nodes | py json-list)"
+          # Основной профиль (max-dummy, idle-timeout), профили, профиль новых и IPv6 в туннеле
+          _wgobf_preset main; _kv dummy:n "$PP_DUMMY"; _kv idle:n "$PP_IDLE"
+          _kv default "$(wgobf_default_preset)"; _kv ph_version "$WGOBF_PH_VERSION"
+          _kv presets:j "$(_api_wgobf_presets "$uout" | py json-rows name port:n masking obfb:n dummy:n idle:n engine running:b clients:n ufw)"
+          _kv ipv6:b "$([[ "$(wgobf_get IPV6)" == 1 ]] && echo 1 || echo 0)"; _kv net6 "$(wgobf_get NET6)"
+          _kv ipv6_why "$(wgobf_ipv6_why 2>/dev/null || true)"
         fi; } | api_obj
-      wgobf_installed && wgobf_status "$u"
+      wgobf_installed && wgobf_status "$u" "$uout"
       return 0 ;;
     install) wgobf_install_opts "$@" ;;
+    presets)
+      wgobf_installed || { echo '[]' > "$API_DATA"; return 0; }
+      _api_wgobf_presets "$(ufw_status_text)" | api_rows name port:n masking obfb:n dummy:n idle:n engine running:b clients:n ufw ;;
+    preset)
+      a="${1:-}"; shift || true
+      case "$a" in
+        add) wgobf_preset_add "$@" ;; set) wgobf_preset_set "$@" ;;
+        del) wgobf_preset_del "${1:-}" ;; default) wgobf_preset_default "${1:-}" ;;
+        key) wgobf_rotate_key "${1:-}" ;;
+        *) _api_usage "wgobf preset add|set ИМЯ [port=] [masking=STUN|NONE|MEDIA] [obfb=] [dummy=] [idle=]|del|default|key ИМЯ" ;;
+      esac ;;
+    assign) wgobf_assign "${1:-}" "${2:-}" ;;
+    ipv6) wgobf_ipv6 "${1:-}" ;;
     clients)
       wgobf_installed || { echo '[]' > "$API_DATA"; return 0; }
       dump=$(wg show "$WGOBF_IF" dump 2>/dev/null | tail -n +2 || true); now=$(date +%s)
       while IFS= read -r name; do
-        pub=$(awk -v t="# client=$name" '$0 == t {f = 1; next} f && /^PublicKey = / {print $3; exit}' "$WGOBF_WG_CONF")
-        ip=$(awk -v t="# client=$name" '$0 == t {f = 1; next} f && /^AllowedIPs = / {print $3; exit}' "$WGOBF_WG_CONF")
+        pub=$(wgobf_client_pub "$name"); ip=$(wgobf_client_ip "$name")
         # Рукопожатие и трафик с подъёма wgobf0 (счётчики WireGuard)
         hs="" rx="" tx=""          # у нового клиента строки в dump нет: прошлый не тянется
         read -r hs rx tx < <(awk -v k="$pub" '$1 == k {print $5, $6, $7; exit}' <<< "$dump") || true
         [[ "${hs:-}" =~ ^[0-9]+$ ]] && (( hs > 0 )) && hs=$((now - hs)) || hs=""
         [[ "${rx:-}" =~ ^[0-9]+$ ]] || rx=0; [[ "${tx:-}" =~ ^[0-9]+$ ]] || tx=0
-        printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "${ip%/32}" "$hs" "$rx" "$tx" "$(wgobf_route_of "${ip%/32}")"
-      done < <(wgobf_clients) | api_rows name ip ago:n rx:n tx:n route ;;
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$ip" "$hs" "$rx" "$tx" "$(wgobf_route_of "$ip")" \
+          "$(wgobf_client_preset "$name")" "$pub" "$(wgobf_client_ip6 "$name")"
+      done < <(wgobf_clients) | api_rows name ip ago:n rx:n tx:n route preset pub ip6 ;;
     route) wgobf_route_set "${1:-}" "${2:-}" ;;
     rename)
       [[ -n "${1:-}" && -n "${2:-}" ]] || { _api_usage "wgobf rename СТАРОЕ НОВОЕ"; return; }
@@ -869,13 +977,14 @@ _api_wgobf() {
       [[ -n "$name" ]] || { _api_usage "wgobf $a ИМЯ"; return; }
       wgobf_installed || { err "WG + обфускатор не установлен"; return 1; }
       case "$a" in
-        add) wgobf_add_client "$name" || return 1 ;;
+        add) wgobf_add_client "$name" "${2:-}" || return 1 ;;
         del) wgobf_delete_client "$name"; return ;;
-        bundle) wgobf_clients | grep -qxF "$name" || { err "Клиента $name нет"; return 1; } ;;
+        bundle) grep -qxF -- "$name" <<< "$(wgobf_clients)" || { err "Клиента $name нет"; return 1; } ;;
       esac
       dir="$WGOBF_CLIENTS/$name"
-      [[ -f "$dir/phobos-link.txt" && -f "$dir/keenetic.txt" ]] || wgobf_write_bundle "$name" || return 1
+      wgobf_bundle_fresh "$name" || return 1
       { _kv name "$name"; _kv dir "$dir"; _kv phobos:f "$dir/phobos-link.txt"
+        _kv preset "$(wgobf_client_preset "$name")"; _kv pub "$(wgobf_client_pub "$name")"
         _kv files:j "$(for f in wg.conf obfuscator.conf wg-direct.conf phobos.conf keenetic.txt README.txt install-linux.sh; do
                           [[ -f "$dir/$f" ]] && printf '%s\t%s\n' "$f" "$dir/$f"
                         done | py json-rows name path)"; } | api_obj ;;
@@ -885,8 +994,21 @@ _api_wgobf() {
     clean) wgobf_set_clean "${1:-}" ;;
     rotate-key) wgobf_rotate_key ;;
     remove) wgobf_remove quiet ;;
-    *) _api_usage "wgobf status|install [ключ=значение...]|clients|add|del|bundle ИМЯ|rename СТАРОЕ НОВОЕ|route ИМЯ|all direct|warp|xray[:выход]|exits[:нода]|restart|masking STUN|NONE|clean 0|1|rotate-key|remove" ;;
+    *) _api_usage "wgobf status|install [ключ=значение...]|clients|add ИМЯ [ПРОФИЛЬ]|del|bundle ИМЯ|rename СТАРОЕ НОВОЕ|route ИМЯ|all direct|warp|xray[:выход]|exits[:нода]|restart|masking STUN|NONE|clean 0|1|rotate-key|presets|preset ...|assign КЛИЕНТ ПРОФИЛЬ|ipv6 on|off|remove" ;;
   esac
+}
+
+# Профили: основной первым — имя, порт, маскировка, obfuscate-bytes (в конфигах),
+# max-dummy, idle, движок, служба работает, клиентов, порт в UFW (off|open|closed)
+_api_wgobf_presets() {  # вывод ufw status
+  local p u
+  for p in main $(wgobf_presets); do
+    _wgobf_preset "$p" || continue
+    if [[ "$p" == main ]]; then u="$WGOBF_UNIT"; else u=$(_wgobf_preset_unit "$p"); fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$p" "$PP_PORT" "$PP_MASK" "$PP_EOBFB" "$PP_DUMMY" "$PP_IDLE" \
+      "$(_wgobf_engine "$PP_MASK" "$PP_OBFB")" "$(_b unit_active "$u")" "$(_wgobf_preset_clients "$p" | grep -c . || true)" \
+      "$(ufw_port_state "$PP_PORT/udp" "${1:-}")"
+  done
 }
 
 # ── Обновление, бот, удаление ─────────────────────────────
@@ -1078,6 +1200,43 @@ _api_vkblock() {
   esac
 }
 
+# ── РФ мимо VPN ───────────────────────────────────────────
+_api_rublock() {
+  local a="${1:-status}" on=0
+  shift || true
+  case "$a" in
+    status)
+      rublock_on && on=1
+      { _kv enabled:b "$on"; _kv active:b "$( (( on )) && _b rublock_rules_ok || echo 0)"
+        _kv nets:n "$(_rublock_get ENTRIES)"
+        _kv updated:n "$(_rublock_get UPDATED)"; _kv src "$(_rublock_get SRC)"; _kv error "$(_rublock_get ERROR)"
+        _kv blocked:n "$( (( on )) && rublock_blocked || echo 0)"
+        _kv rudirect:b "$(_b rudirect_on)"
+        _kv home:b "$(_b test "$(server_country)" = RU)"
+      } | api_obj ;;
+    on) rublock_enable ;;
+    off) rublock_disable ;;
+    update) rublock_update ;;
+    *) _api_usage "rublock status|on|off|update" ;;
+  esac
+}
+
+# ── Почта: порт 25 ────────────────────────────────────────
+_api_smtpblock() {
+  local a="${1:-status}" on=0
+  shift || true
+  case "$a" in
+    status)
+      smtpblock_on && on=1
+      { _kv enabled:b "$on"; _kv active:b "$( (( on )) && _b smtpblock_rules_ok || echo 0)"
+        _kv dropped:n "$( (( on )) && smtpblock_dropped || echo 0)"
+      } | api_obj ;;
+    on) smtpblock_enable ;;
+    off) smtpblock_disable ;;
+    *) _api_usage "smtpblock status|on|off" ;;
+  esac
+}
+
 # ── Перенос из Amnezia (Docker) ───────────────────────────
 # Страна сервера (флаг в шапке панели): вручную или снова по геосервисам;
 # refresh — спросить геосервисы сейчас, не дожидаясь суток
@@ -1124,14 +1283,17 @@ _api_log() {
     module) file="$MOD_LOG" ;;           expire) file="$EXPIRE_LOG" ;;
     cascade) file="$CASCADE_LOG" ;;      warp-health) file="$WARP_HEALTH_LOG" ;;
     dns-health) file="$DNS_HEALTH_LOG" ;; usque) file="$USQUE_LOG" ;;
-    awg) unit="${awg_quick}@$AWG_IF" ;;     warp) unit=awg-warp.service ;;
+    awg) unit="${awg_quick}@${AWG_IF}" ;;     warp) unit=awg-warp.service ;;
     xray) unit="$XRAY_UNIT $XRAY_ROUTING_UNIT" ;; xray-routing) unit="$XRAY_ROUTING_UNIT" ;;
     tun2socks) unit="$T2S_UNIT" ;;       exits) unit="$EXITS_UNIT" ;;
-    dns) unit="$DNS_UNIT" ;;             wgobf) unit="$WGOBF_UNIT" ;;
+    dns) unit="$DNS_UNIT" ;;
+    # Обфускатор — основной и службы профилей одним журналом
+    wgobf) unit="$WGOBF_UNIT"; for u in $(wgobf_presets); do unit+=" $(_wgobf_preset_unit "$u")"; done ;;
     bot) unit="$BOT_UNIT" ;;             web) file="$WEB_LOG" ;;
     antiscan) file="$ANTISCAN_LOG" ;;   vkblock) file="$VKBLOCK_LOG" ;;
+    rublock) file="$RUBLOCK_LOG" ;;
     rudirect) file="$RUDIRECT_LOG" ;;   tunfail) file="$TUNFAIL_LOG" ;;
-    *) _api_usage "log manager|install|module|expire|cascade|warp-health|dns-health|usque|awg|warp|xray|xray-routing|tun2socks|exits|dns|wgobf|bot|web|antiscan|vkblock|rudirect|tunfail [строк]"; return ;;
+    *) _api_usage "log manager|install|module|expire|cascade|warp-health|dns-health|usque|awg|warp|xray|xray-routing|tun2socks|exits|dns|wgobf|bot|web|antiscan|vkblock|rublock|rudirect|tunfail [строк]"; return ;;
   esac
   if [[ -n "$file" ]]; then
     [[ -f "$file" ]] || { info "Журнала $file нет"; return 0; }
@@ -1219,15 +1381,16 @@ _api_readonly() {
   [[ "$a $b" != *[[:space:]]*[[:space:]]* ]] || return 1
   case "$a $b $c" in
     "server params "|"server params check"|"bot proxy get"|"bot proxy check"|"bot proxy candidates"|"bot webapp get"|\
-    "tunnels fail "|"tunnels fail list") return 0 ;;
+    "tunnels fail "|"tunnels fail list"|"backup key "|"backup key status"|"xray sub "|"xray sub status"|\
+    "xray observatory "|"xray observatory get") return 0 ;;
   esac
   case "$a $b" in
     "server info"|"module report"|"module tags"|"module check"|"module backups"|"clients "|"clients list"|\
-    "client conf"|"traffic daily"|"traffic now"|"backup list"|"backup inspect"|"tunnels "|"tunnels status"|\
+    "client conf"|"traffic daily"|"traffic now"|"backup list"|"backup inspect"|"backup pack"|"tunnels "|"tunnels status"|\
     "tunnels clients"|"warp status"|"warp probe"|"xray status"|"xray probe"|"xray diag"|"t2s status"|"exits status"|"cascade list"|\
-    "cascade diag"|"dns status"|"wgobf status"|"wgobf clients"|"update status"|"update check"|"update changelog"|\
+    "cascade diag"|"dns status"|"wgobf status"|"wgobf clients"|"wgobf presets"|"update status"|"update check"|"update changelog"|\
     "bot status"|"cert "|"cert status"|"cert find"|"web status"|"antiscan status"|"amnezia "|"amnezia status"|\
-    "amnezia scan"|"vkblock "|"vkblock status"|"entry "|"entry list"|"rudirect "|"rudirect status"|"diag route") return 0 ;;
+    "amnezia scan"|"vkblock "|"vkblock status"|"rublock "|"rublock status"|"smtpblock "|"smtpblock status"|"entry "|"entry list"|"rudirect "|"rudirect status"|"diag route") return 0 ;;
   esac
   return 1
 }
@@ -1278,6 +1441,8 @@ api_dispatch() {
     web) _api_web "$@" ;;
     antiscan) _api_antiscan "$@" ;;
     vkblock) _api_vkblock "$@" ;;
+    rublock) _api_rublock "$@" ;;
+    smtpblock) _api_smtpblock "$@" ;;
     amnezia) _api_amnezia "$@" ;;
     country) _api_country "$@" ;;
     uninstall) _api_uninstall "$@" ;;
@@ -1285,7 +1450,7 @@ api_dispatch() {
     job) _api_job "$@" ;;
     help)
       echo "Разделы: status server module clients client mimicry traffic diag backup tunnels warp xray t2s"
-      echo "         exits cascade entry dns wgobf update bot cert web antiscan vkblock rudirect amnezia country uninstall log job version"
+      echo "         exits cascade entry dns wgobf update bot cert web antiscan vkblock rublock smtpblock rudirect amnezia country uninstall log job version"
       echo "Подсказка по разделу: awg2 api РАЗДЕЛ" ;;
     *) err "Неизвестная команда: $cmd — awg2 api help"; return 2 ;;
   esac
@@ -1296,7 +1461,8 @@ _api_job_prepare() {
   local dir="$API_JOBS/${1:-}"
   [[ "${1:-}" =~ ^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}$ && -f "$dir/cmd" ]] || return 1
   mapfile -d '' -t API_ARGS < "$dir/cmd"
-  [[ -f "$dir/stdin" ]] && cp "$dir/stdin" "$API_IN"
+  # stdin задачи (там бывает пароль бэкапа) — один раз: прочитан и удалён
+  [[ -f "$dir/stdin" ]] && cp "$dir/stdin" "$API_IN" && rm -f "$dir/stdin"
   API_STDIN_READ=1
   API_LOG="$dir/log"
   API_RESULT="$dir/result.json"
@@ -1330,6 +1496,10 @@ api_main() {
     expire_watchdog || true
     antiscan_watchdog || true
     vkblock_watchdog || true
+    rublock_watchdog || true
+    smtpblock_watchdog || true
+    kfix_watchdog || true
+    xray_sub_watchdog || true
     rudirect_watchdog || true
     tunfail_watchdog || true
     if _api_readonly "${API_ARGS[@]}"; then

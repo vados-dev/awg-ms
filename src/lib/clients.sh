@@ -123,7 +123,7 @@ client_reissue() {  # имя
     awg set "$AWG_IF" peer "$old" remove 2>/dev/null
     awg set "$AWG_IF" peer "$pub" preshared-key <(printf '%s\n' "$psk") \
       allowed-ips "$(clients_tsv | awk -F'\t' -v k="$pub" '$2 == k {print $3; exit}')" \
-      || warn "Ядро не приняло новый ключ — перезапусти $AWG_IF"
+      || warn "Ядро не приняло новый ключ — перезапусти ${AWG_IF}"
   fi
   [[ -f "$TRAFFIC_DB" ]] && { py traffic-rekey "$TRAFFIC_DB" "$old" "$pub" || warn "Счётчики трафика начнутся заново"; }
   rm -f "$EXPIRE_STATE_DIR/warn1h_${old//[^A-Za-z0-9]/_}"

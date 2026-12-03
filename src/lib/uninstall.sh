@@ -33,7 +33,7 @@ tunnels_remove_all() {
   tunfail_remove
   tunnels_panic_reset quiet
   rudirect_remove
-  for n in $(exits_nodes); do systemctl disable --now "awg-quick@awg-exit-$n" &>/dev/null || true; done
+  for n in $(exits_nodes); do systemctl disable --now "${awg_quick}@awg-exit-$n" &>/dev/null || true; done
   remove_unit awg-warp.service awg-usque.service awg-warp-healthcheck.timer awg-warp-healthcheck.service \
     "$XRAY_ROUTING_UNIT" "$XRAY_TUN_UNIT" "$XRAY_UNIT" awg-xray-rugeo.timer awg-xray-rugeo.service \
     "$T2S_UNIT" "$EXITS_UNIT" "$EXITS_HEALTH_TIMER" "$EXITS_HEALTH_UNIT" awg-dns-persist.service awg-dns-healthcheck.timer awg-dns-healthcheck.service
@@ -55,11 +55,11 @@ tunnels_remove_all() {
 # Файлы, которые кладёт «make install» amneziawg-tools.
 _tools_files() {
   local d
-  for d in /usr/bin /usr/local/bin; do echo "$d/awg" "$d/awg-quick"; done
+  for d in /usr/bin /usr/local/bin; do echo "$d/${awg}" "$d/${awg_quick}"; done
   echo /usr/share/man/man8/awg.8 /usr/share/man/man8/awg-quick.8 \
-       /usr/share/bash-completion/completions/awg /usr/share/bash-completion/completions/awg-quick \
-       /lib/systemd/system/awg-quick@.service /lib/systemd/system/awg-quick.target \
-       /usr/lib/systemd/system/awg-quick@.service /usr/lib/systemd/system/awg-quick.target
+       /usr/share/bash-completion/completions/${awg} /usr/share/bash-completion/completions/${awg_quick} \
+       /lib/systemd/system/${awg_quick}@.service /lib/systemd/system/${awg_quick}.target \
+       /usr/lib/systemd/system/${awg_quick}@.service /usr/lib/systemd/system/${awg_quick}.target
 }
 
 # Распакованные архивы Тулзы (с awg2.sh и awg_bot): из них «Установить бота»
@@ -82,7 +82,7 @@ do_uninstall() {
   hdr "Удаление AWG Toolza"
   warn "Будет удалено:"
   echo -e "  ${R}—${N} сервер ${AWG_IF}, его клиенты и автозапуск"
-  echo -e "  ${R}—${N} модуль ядра (DKMS) и утилиты awg / ${awg_quick}"
+  echo -e "  ${R}—${N} модуль ядра (DKMS) и утилиты awg / awg-quick"
   echo -e "  ${R}—${N} туннели: WARP, Xray, tun2socks, exit-ноды, каскад, шифрованный DNS"
   echo -e "  ${R}—${N} таймер сроков клиентов, правила UFW с меткой AmneziaWG"
   bot_installed && echo -e "  ${R}—${N} Telegram-бот ${D}(спрошу отдельно)${N}"
@@ -130,7 +130,7 @@ uninstall_all() {
   fi
 
   server_exists && do_backup
-  ${awg_quick} down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
+  awg-quick down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
   expire_remove
   systemctl disable ${awg_quick}@${AWG_IF} &>/dev/null || true
   rm -rf "$AUTOSTART_DROPIN"
@@ -140,6 +140,7 @@ uninstall_all() {
   info "Туннели..."
   tunnels_remove_all
   info "Модуль ядра и утилиты..."
+  kfix_remove
   if command -v dkms &>/dev/null; then
     for v in $(dkms status "$MOD_NAME" 2>/dev/null | sed -n "s#^$MOD_NAME/\([^,:]*\).*#\1#p" | sort -u); do
       dkms remove -m "$MOD_NAME" -v "$v" --all &>/dev/null || true
@@ -162,10 +163,12 @@ uninstall_all() {
   if web_installed; then info "Веб-панель оставлена — сервера AWG в ней больше нет"; web_vpn_changed; fi
   # Антисканер и «VK и Max мимо VPN» работают через свои скрипты и без awg2,
   # но управлять ими без awg2 нечем — уходят вместе со скриптом, иначе остаются
-  if [[ "$del_self" == y ]]; then antiscan_remove; vkblock_remove
+  if [[ "$del_self" == y ]]; then antiscan_remove; vkblock_remove; rublock_remove; smtpblock_remove
   else
     if antiscan_on; then info "Антисканер оставлен и продолжит работать"; fi
     if vkblock_on; then info "VK и Max мимо VPN оставлено и продолжит работать"; fi
+    if rublock_on; then info "РФ мимо VPN оставлено и продолжит работать"; fi
+    if smtpblock_on; then info "Порт 25 для клиентов остаётся закрытым"; fi
   fi
   if [[ "$del_bot" == y ]]; then
     bot_uninstall quiet

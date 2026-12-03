@@ -5,7 +5,7 @@
 # ненулевая команда обрывала бы скрипт посреди настройки сети.
 set -uo pipefail
 
-VERSION="v1.2.63"
+VERSION="v1.2.72"
 # Буква тестовой сборки (AWG_BUILD=b ./build.sh): видна в меню, боте и панели,
 # в сравнении версий не участвует. У выпущенной сборки пусто.
 BUILD=""
@@ -385,11 +385,13 @@ AWG_CONF_DIR="/etc/VPN/configs/${AWG_IF}"
 CLIENT_DIR="${AWG_CONF_DIR}/clients"                 # клиенты: /root/<имя>_awg2.conf | _awg3.conf
 AUTOSTART_DROPIN="/etc/systemd/system/awg31-quick@${AWG_IF}.service.d"
 MODULES_LOAD_FILE="/etc/modules-load.d/amneziawg.conf"
+KMODS_DIR="/lib/modules"             # модули и заголовки ядер (build) — по ядру в каталоге
+DKMS_DIR="/var/lib/dkms"             # сборки DKMS и их журналы (make.log)
 SYSCTL_FORWARD_FILE="/etc/sysctl.d/97-amneziawg.conf"  #99-awg2.conf
 
 # Компоненты собираются из исходников апстрима через git + DKMS.
 MOD_REPO="https://github.com/vados-dev/amneziawg-linux-kernel-module-vds.git"
-TOOLS_REPO="https://github.com/amnezia-vpn/amneziawg-tools.git"
+TOOLS_REPO="https://github.com/vados-dev/amneziawg-tools-vds.git"
 MOD_NAME="amneziawg"
 MOD_DKMS_VER="3.1.20261113-02-vds"               # апстрим держит 1.0.0 во всех тегах
 MOD_SRC_DIR="/usr/src/${MOD_NAME}-${MOD_DKMS_VER}"
@@ -397,6 +399,10 @@ MOD_TAG_FILE="$STATE_DIR/module_tag"
 TOOLS_TAG_FILE="$STATE_DIR/tools_tag"
 MOD_BACKUP_DIR="/var/backups/awg-mod"
 MOD_LOG="/var/log/awg-mod-update.log"
+# Автосборка модуля под новые ядра: итог последней попытки, отметка «включена»
+# (и «жива» — для сторожа таймера), повтор неудачи с теми же ядрами — через 6 ч
+KFIX_STATE="$STATE_DIR/kernel-fix"; KFIX_ON="$STATE_DIR/kernel-fix.on"; KFIX_HEAL="$STATE_DIR/kernel-fix.heal"
+KFIX_TIMER="awg2-kernel-fix.timer" KFIX_RETRY=21600
 MOD_FALLBACK_TAG="v3.1.20260906-vds"   # сборка с 6.1.0-7-amd64 (2026-09-06) — последняя, которая работала на всех ядрах Debian 12/13 и Ubuntu 24.04/24.10
 TOOLS_FALLBACK_TAG="v3.1.20260812-vds" # сборка с 6.1.0-7-amd64 (2026-08-12) — последняя, которая работала на всех ядрах Debian 12/13 и Ubuntu 24.04/24.10
 UPSTREAM_CACHE="$STATE_DIR/upstream_tags"
@@ -432,6 +438,11 @@ _real_home() {
   echo "${home:-/root}"
 }
 BACKUP_DIR="$(_real_home)/awg_backup"
+# Пароль бэкапов: им шифруются файлы, которые уходят с сервера (бот, панель).
+# Число итераций в файле не хранится — расшифровка на компьютере берёт его из README
+BACKUP_KEY="$STATE_DIR/backup.key"           # пароль, первая строка; 600
+BACKUP_OUT="$STATE_DIR/backup-out"           # файлы на выдачу: забравший удаляет
+BACKUP_ENC_ITER=200000
 
 # ── Туннели ───────────────────────────────────────────────
 # Номера таблиц маршрутизации — общие для всех версий awg2.
@@ -441,6 +452,7 @@ XRAY_TABLE=201
 EXITS_TABLE=202
 EXITS_TABLE_BASE=210
 EXITS_TABLE_MAX=249
+RT_LOCAL_PRIO=80        # «к клиентам VPN — по main»: раньше РФ-правил (85, 90) и таблиц туннелей
 
 WARP_IF="${WARP_IFACE:-warp0}"
 WARP_DIR="/etc/wgcf"
@@ -453,9 +465,17 @@ WARP_BACKEND_FILE="/etc/awg-warp-backend"
 WARP_AUTOSTART_SCRIPT="$WARP_DIR/warp-autostart.sh"
 WARP_HEALTH_SCRIPT="/usr/local/bin/awg-warp-healthcheck.sh"
 WARP_HEALTH_LOG="/var/log/awg-warp-health.log"
+WARP_HEALTH_FAILS="/tmp/awg-warp-fails"     # провалов подряд
+WARP_HEALTH_RETRY="/tmp/awg-warp-retry"     # попыток вернуть WARP после отказа
 WARPSCOUT_BIN="/usr/local/bin/warpscout"
 WARPSCOUT_DIR="/etc/warpscout"
 WARPSCOUT_ACCOUNT="$WARPSCOUT_DIR/warpscout-account.json"
+WARPSCOUT_FOUND="$WARPSCOUT_DIR/found.conf"      # конфиг лучшего узла от сканера (-conf), до переноса в профиль
+WARP_SCOUT_COUNTRY="$WARP_DIR/scout-country"     # страна последнего поиска узла: её держит и автопилот
+WARP_AUTOPILOT="$WARP_DIR/autopilot"             # есть файл — автопилот: WARP молчит — сначала другой узел
+WARP_AUTOPILOT_LAST="/tmp/awg-warp-autopilot"    # время последней попытки автопилота (не чаще раза в 30 минут)
+WARP_AUTOPILOT_GAP=1800
+WARP_JUNK_TIME=600                               # перебор параметров find-junk — не дольше, секунд
 USQUE_DIR="/etc/usque"
 USQUE_CONF="$USQUE_DIR/config.json"
 USQUE_BIN="/usr/local/bin/usque"
@@ -501,6 +521,12 @@ XRAY_ROUTING_UNIT="awg-xray-routing.service"
 XRAY_CHECK_HINT="проверь ссылку выхода: она могла устареть или сервер выхода недоступен — «Диагностика» покажет, какой выход не отвечает"
 XRAY_ROUTING_SCRIPT="/usr/local/bin/awg2-xray-routing.sh"
 XRAY_RUGEO_URL="https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download"
+# Подписка Xray: адрес и состояние (адрес — секрет, в нём ключ доступа), имена серверов
+XRAY_SUB_CONF="$XRAY_DIR/sub.conf"; XRAY_SUB_LIST="$XRAY_DIR/sub.list"; XRAY_SUB_TIMER="awg-xray-sub.timer"
+# Клиент подписки представляется v2rayN: так панели (3x-ui, Marzban, Remnawave)
+# отдают список ссылками; ответ больше 2 МБ — не подписка; без заголовка
+# profile-update-interval — раз в 6 часов
+XRAY_SUB_UA="v2rayN/7.0" XRAY_SUB_MAX=2097152 XRAY_SUB_EVERY=6
 
 T2S_BIN="/usr/local/bin/tun2socks"
 T2S_DIR="/etc/tun2socks"
@@ -548,6 +574,16 @@ WGOBF_UNIT="awg-wgobf.service"
 WGOBF_CLIENTS="/root/wgobf"
 WGOBF_TAG="awg-wgobf"
 WGOBF_MTU=1380
+# Профили обфускации с MEDIA или obfuscate-bytes — форк wg-obfuscator из
+# Phobos (GPL-3.0; github.com/Ground-Zerro/Phobos): собирается из
+# закреплённого коммита, качается только его каталог src/phobos-obfuscator
+WGOBF_PH_REPO="https://github.com/Ground-Zerro/Phobos.git"
+WGOBF_PH_COMMIT="22aedefda053062dc58c036072d2da6e216d5a34"
+WGOBF_PH_SRC="src/phobos-obfuscator"
+WGOBF_PH_VERSION="1.4.1"
+WGOBF_PH_BIN="$WGOBF_LIB/phobos-obfuscator"
+WGOBF_PRESETS_MAX=8            # профилей сверх основного
+WGOBF_BUNDLE_V=3               # формат комплекта клиента: старее — пересобирается при показе
 
 # ── Telegram-бот ──────────────────────────────────────────
 BOT_CONF="/etc/awg-bot.conf"
@@ -621,6 +657,24 @@ RUDIRECT_SRCS="https://raw.githubusercontent.com/ipverse/rir-ip/master/country/r
 # шире — подменён: прежний не заменяют. Своих записей — не больше 500
 RUDIRECT_MIN=2000 RUDIRECT_MINADDR=20000000 RUDIRECT_MAX4=134217728 RUDIRECT_USER_MAX=500
 
+# ── РФ мимо VPN (клиенты не ходят через сервер в сети России) ──
+# Список и его проверка — те же, что у «РФ напрямую» (RUDIRECT_SRCS и границы)
+RUBLOCK_DIR="$STATE_DIR/rublock"             # список и состояние
+RUBLOCK_CONF="$RUBLOCK_DIR/rublock.conf"     # ON, UPDATED, ERROR, ENTRIES, SRC
+RUBLOCK_SCRIPT="/usr/local/bin/awg2-rublock"
+RUBLOCK_LOG="/var/log/awg2-rublock.log"
+RUBLOCK_SET="awg2-rublock" RUBLOCK_TAG="awg2-rublock"
+# Метка «RB» в тех же старших битах, что у «РФ напрямую»; правило — «prohibit»
+# раньше и его, и туннелей: клиенту сразу отказ (ICMP), а не ожидание
+RUBLOCK_MARK="0x52420000/0xffff0000" RUBLOCK_PRIO=85
+RUBLOCK_UNIT="awg2-rublock.service" RUBLOCK_TIMER="awg2-rublock-update.timer"
+
+# ── Почта: исходящий SMTP (порт 25) клиентов закрыт ──
+SMTPBLOCK_FLAG="$STATE_DIR/smtpblock"        # есть файл — включено
+SMTPBLOCK_SCRIPT="/usr/local/bin/awg2-smtpblock"
+SMTPBLOCK_TAG="awg2-smtpblock"
+SMTPBLOCK_UNIT="awg2-smtpblock.service" SMTPBLOCK_TIMER="awg2-smtpblock-heal.timer"
+
 # ── Если туннель упал (режим на каждый туннель: напрямую или блокировать) ──
 TUNFAIL_CONF="/etc/awg2/tunnel-fail.conf"    # warp=block, xray=direct… (нет строки — direct)
 TUNFAIL_SCRIPT="/usr/local/bin/awg2-tunfail"
@@ -638,6 +692,11 @@ GH_MIRRORS=("" "https://ghproxy.net/" "https://gh-proxy.com/" "https://mirror.gh
 #set -e -o pipefail
 #shopt -s extglob
 #export LC_ALL=C
+
+#-> Colors:
+_c() { [ $# == 0 ] && printf "\e[0m" || printf "$1" | sed 's/\(.\)/\1;/g;s/\([SDIUFNHT]\)/2\1/g;s/\([KRGYBMCW]\)/3\1/g;s/\([krgybmcw]\)/4\1/g;y/SDIUFNHTsdiufnhtKRGYBMCWkrgybmcw/12345789123457890123456701234567/;s/^\(.*\);$/\\e[\1m/g'; }
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then cecho() { printf "$(_c "$1")%b\033[0m\n" "$2"; }; ok_color() { cecho Gs "$*"; }; err_color() { cecho Rs "$*"; }; else cecho() { printf '%b\n' "$2"; }; ok_color() { echo "$*"; }; err_color() { echo "$*"; }; fi
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then cprintf() { printf "$(_c "$1")%b" "$2"; }; else cprintf() { printf '%b' "$2"; }; fi
 
 #-> Dynamic vars:
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
@@ -664,22 +723,31 @@ KERNEL_VERSION="$(uname -r)"
 MOD_BRANCH="${mod_branch}"
 LOCAL_BUILD=0
 NONINTERACTIVE=0
-awg_quick="awg31-quick"
+#-> Переопределение бинарника awg (да любого другого).
+#awg="${AWG_IF:-awg31}"
+#awg() { [ -f "$(which $awg)" ] >&2 || die "$awg not found"; $awg "$@"; }
+#awg_quick="${awg}-quick"
+firewall="firewalld"
 
 # Common functions
-cmd()  { printf '  [\033[1;33m✨\033[0m]\033[1m %s \033[0m\n' "$*" >&2; "$@"; }
-log()  { printf ' \033[1;34m 📋 INFO:\033[0;8m [%s] - %s.\033[0m\n' "$PROGRAM" "$*"; }
-warn() { printf ' \033[1;33m ⚡ WARN:\033[0;1m [%s] - %s.\033[0m\n' "$PROGRAM" "$*" >&2; }
-err()  { printf ' \033[0;31m ⚫ ERROR:\033[0;1m [%s] - %s!\033[0m\n' "$PROGRAM" "$*" >&2; }
-die()  { printf ' \033[1;31m ❌ CRITICAL:\033[0;1m [%s] - %s!\033[0m\n' "$PROGRAM" "$*" >&2; exit 1; }
+LINE='━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━'
+hdr() { cecho sB ${LINE}; cecho sW "  $*"; cecho sB ${LINE}; }
+ok_box() { cecho sG ${LINE}; cecho sW "  $*"; cecho sG ${LINE}; }
+answer_box() { cecho sY " ⚡ $*"; }
+cmd() { cecho sY "[✨]#: $(printf '%q ' "$@")" >&2; }
+ok() { local rc="$?" m="${1:-}"; [ -z "$m" ] && m="rc=${rc}"; [ "$rc" -eq 0 ] && ok_color " √ $m" || err_color " ✘ $m"; return "$rc"; }
+log()  { cecho sB " 📋 INFO: [$me_name] - $*."; }
+warn() { cprintf sY " ⚡ WARN:" >&2; cprintf sW " [$me_name] - $*." >&2; printf '\n' >&2; }
+err()  { cprintf R  " ⚫ ERROR:" >&2; cprintf sW " [$me_name] - $*!" >&2; printf '\n' >&2; }
+die()  { cprintf sR " ❌ CRITICAL: [$me_name] - $*!" >&2; printf '\n' >&2; exit 1; }
+prompt_yn() { local d="${2,,}"; [ "$d" = "y" ] && cprintf sW "$1 [Y/n]: " || cprintf sW "$1 [y/N]: "; }
 
 [ "$(id -u)" -eq 0 ] || die "Запускайте от root."
 
-#-> Переопределение бинарника awg (да любого другого).
-awg="${AWG_IF:-awg31}"
-#awg() { [ -f "$(which $awg)" ] >&2 || die "$awg not found"; $awg "$@"; }
-
 os_type="";
+
+#awg() { cmd ${awg}; }
+#awg_quick() { cmd ${awg_quick}; }
 
 os_supported() {
     # shellcheck disable=SC1091
@@ -748,6 +816,53 @@ write_client_conf() {
 readonly -f write_client_conf
 export -f write_client_conf
 
+components_deps() {
+    if [[ "$os_type" == "deb" ]]; then
+      need_cmds git:git make:build-essential gcc:build-essential dkms:dkms pkg-config:pkg-config \
+        || return 1
+      dpkg -s libmnl-dev &>/dev/null || apt_install libmnl-dev >/dev/null 2>&1 || { err "Не ставится libmnl-dev"; return 1; }
+    else
+      dnf_install libmnl-devel
+    fi
+}
+readonly -f components_deps
+export -f components_deps
+
+server_start_new() {
+  awg-quick down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
+  awg_up_diag || return 1
+  if [[ "$firewall" == "firewalld" ]]; then
+    warn "Не забудьте открыть порт $S_PORT/udp в firewalld!"
+  else
+    ufw_open "$S_PORT/udp" AmneziaWG
+    ufw_forward_accept
+  fi
+  setup_autostart
+  expire_install
+  web_vpn_changed
+  log_info "сервер создан: AWG $S_PROTO, профиль $S_PROFILE, порт $S_PORT"
+}
+readonly -f server_start_new
+export -f server_start_new
+
+conf_uplink() {
+  [[ -f "$SERVER_CONF" ]] || return 1
+#  sed -nE 's/^PostUp *=.*POSTROUTING -s [^ ]+ -o ([^ ]+) -j MASQUERADE.*/\1/p' "$SERVER_CONF" | head -1 | grep .
+}
+readonly -f conf_uplink
+export -f conf_uplink
+
+proto_why() {  # версия
+  local key=HeaderProtectionKey fam
+  [[ "$1" == 3.1 ]] && key=RandomTrailers
+  command -v ${awg} &>/dev/null || { echo components; return 0; }
+  grep -qa "$key" "$(command -v ${awg})" || { echo tools; return 0; }
+  fam=$(tag_family "$(mod_tag)")
+  if [[ -n "$fam" ]] && [[ "$fam" == 2.0 || ( "$1" == 3.1 && "$fam" == 3.0 ) ]]; then echo module; return 0; fi
+  echo check
+}
+readonly -f proto_why
+export -f proto_why
 
 # /etc/profile.d/custom-compat.sh[scriptname-compat.sh] — оверлей apt → pm для dnf-систем.
 # Подключается через BASH_ENV=/etc/profile.d/custom-compat.sh (см. /etc/environment).
@@ -956,25 +1071,16 @@ os_supported() {
   local major="${OS_VER%%.*}"
   case "$OS_ID" in
     ubuntu)
-      os_type="deb"
-      [[ -z "$OS_VER" ]] && return 0
       [[ "$major" =~ ^[0-9]+$ ]] && (( major >= 24 )) && return 0
       echo "$OS_LABEL — нужна Ubuntu 24.04 или новее"
       ;;
     debian)
-      os_type="deb"
       # testing/sid живут без VERSION_ID — это заведомо новее 12
       [[ -z "$OS_VER" ]] && return 0
       [[ "$major" =~ ^[0-9]+$ ]] && (( major >= 12 )) && return 0
       echo "$OS_LABEL — нужен Debian 12 или новее"
       ;;
-    centos)
-      os_type="rhel"
-      [[ -z "$OS_VER" ]] && return 0
-      [[ "$major" =~ ^[0-9]+$ ]] && (( major >= 9 )) && return 0
-      echo "$OS_LABEL — нужен Centos 9 или новее"
-      ;;
-    *) echo "$OS_LABEL — поддерживаются только Centos 9+, Ubuntu 24.04+ и Debian 12+" ;;
+    *) echo "$OS_LABEL — поддерживаются только Ubuntu 24.04+ и Debian 12+" ;;
   esac
   return 1
 }
@@ -1034,18 +1140,18 @@ headers_candidates() {
 # Ставит заголовки под ядро $1. 0 — каталог build для него появился.
 ensure_headers() {
   local k="$1" pkg
-  [[ -d "/lib/modules/$k/build" ]] && return 0
+  [[ -d "$KMODS_DIR/$k/build" ]] && return 0
   while read -r pkg; do
     apt_install "$pkg" >/dev/null 2>&1 || continue
-    [[ -d "/lib/modules/$k/build" ]] && return 0
+    [[ -d "$KMODS_DIR/$k/build" ]] && return 0
   done < <(headers_candidates "$k")
-  [[ -d "/lib/modules/$k/build" ]]
+  [[ -d "$KMODS_DIR/$k/build" ]]
 }
 
 # Установленные ядра (есть vmlinuz), от старых к новым — по версии, не по алфавиту.
 installed_kernels() {
   local k
-  for k in /lib/modules/*/; do
+  for k in "$KMODS_DIR"/*/; do
     k=${k%/}; k=${k##*/}
     [[ -e "/boot/vmlinuz-$k" ]] && echo "$k"
   done | sort -V
@@ -1063,6 +1169,7 @@ unit_enabled() { systemctl is-enabled --quiet "$1" 2>/dev/null; }
 write_unit() {
   write_file "/etc/systemd/system/$1" 644 && systemctl daemon-reload
 }
+unit_file_exists() { [[ -f "/etc/systemd/system/$1" ]]; }
 
 # Таймер в состоянии «active (elapsed)» больше не сработает никогда, хотя
 # is-active отвечает «active». Так глох таймер сроков и лимитов (v1.2.0-1.2.2):
@@ -1148,6 +1255,15 @@ ipt_del_grep() {
   done < <(iptables-save -t "$t" 2>/dev/null | grep -E -- "^-A .*${re}" || true)
 }
 
+# То же для ip6tables; ip6tables нет — нечего и снимать.
+ip6t_del_tagged() {
+  local t="$1" re="--comment \"?${2}" rule
+  command -v ip6tables &>/dev/null || return 0
+  while IFS= read -r rule; do
+    printf '%s\n' "${rule/#-A /-D }" | xargs ip6tables -t "$t" 2>/dev/null || true
+  done < <(ip6tables-save -t "$t" 2>/dev/null | grep -E -- "^-A .*${re}" || true)
+}
+
 # ── UFW ───────────────────────────────────────────────────
 # LC_ALL=C: ufw переводит вывод («Состояние: активен») — на русской локали
 # Тулза считала бы его выключенным и не открывала бы ни один порт.
@@ -1160,12 +1276,15 @@ ufw_allow() {  # порт/протокол комментарий
 
 # Порт в UFW одним вызовом ufw (он на Python — каждый вызов ~0,1-0,3 с):
 # off — UFW нет или выключен, open — разрешающее правило на порт есть, closed — нет
-ufw_port_state() {  # порт/протокол, как пишет ufw status: 51820/udp
+# Второй аргумент — уже полученный вывод ufw_status_text: несколько портов — один вызов ufw.
+ufw_port_state() {  # порт/протокол, как пишет ufw status: 51820/udp [вывод ufw status]
   local out
-  command -v ufw &>/dev/null && out=$(LC_ALL=C ufw status 2>/dev/null) \
-    && grep -qiE '^Status:[[:space:]]*active' <<< "$out" || { echo off; return 0; }
+  if (( $# > 1 )); then out="$2"; else out=$(ufw_status_text); fi
+  grep -qiE '^Status:[[:space:]]*active' <<< "$out" || { echo off; return 0; }
   if grep -qE "^$1[[:space:]]+ALLOW" <<< "$out"; then echo open; else echo closed; fi
 }
+
+ufw_status_text() { command -v ufw &>/dev/null && LC_ALL=C ufw status 2>/dev/null; return 0; }
 
 # Открыть порт службы с сообщением; UFW выключен — молча ничего.
 ufw_open() {  # порт/протокол комментарий
@@ -1524,9 +1643,9 @@ taken_networks() {
 }
 
 # ═════ conf ═════
-# Конфиг сервера $SERVER_CONF и файлы клиентов.
+# Конфиг сервера ${AWG_IF}.conf и файлы клиентов.
 #
-# Шапка $SERVER_CONF — служебные метки «# КЛЮЧ=значение» до секции [Interface].
+# Шапка ${AWG_IF}.conf — служебные метки «# КЛЮЧ=значение» до секции [Interface].
 # Их читает и Telegram-бот, поэтому имена меток не меняются:
 #   AWG_PROFILE     lite | pro | standard (устаревший)
 #   AWG_PROTO       2.0 | 3.0 | 3.1 (нет метки — 2.0)
@@ -1657,7 +1776,7 @@ client_suffix() { [[ "$(server_proto)" == 3* ]] && echo _awg3 || echo _awg2; }
 # Путь к конфигу клиента: существующий файл любой версии, иначе новый.
 client_file() {
   local f
-  for f in "$CLIENT_DIR/${1}/${1}.conf" "$CLIENT_DIR/${1}_awg3.conf" "$CLIENT_DIR/${1}_awg2.conf"; do
+  for f in "$CLIENT_DIR/${1}_awg3.conf" "$CLIENT_DIR/${1}_awg2.conf"; do
     [[ -f "$f" ]] && { echo "$f"; return 0; }
   done
   echo "$CLIENT_DIR/${1}$(client_suffix).conf"
@@ -1665,18 +1784,11 @@ client_file() {
 
 client_name_of() { local b="${1##*/}"; echo "${b%_awg[23].conf}"; }
 
-
 client_files() {
   local f
   for f in "$CLIENT_DIR"/*_awg[23].conf; do [[ -f "$f" ]] && echo "$f"; done
   return 0
 }
-
-#client_files() {
-#  local f
-#  for f in "$CLIENT_DIR/${1}/${1}.conf" "$CLIENT_DIR"/*_awg[23].conf; do [[ -f "$f" ]] && echo "$f"; done
-#  return 0
-#}
 
 # Суффиксы файлов — под текущую версию протокола (после смены версии/рестора).
 client_files_sync_suffix() {
@@ -1844,7 +1956,7 @@ kernel_gap() {
     [[ "$(printf '%s\n%s\n' "$running" "$k" | sort -V | head -1)" == "$running" ]] || continue
     mod_built_for "$k" && continue
     [[ "$k" == "$running" ]] && mod_loaded && continue
-    if [[ -d "/lib/modules/$k/build" ]]; then echo "$k"; else echo "$k нет-заголовков"; fi
+    if [[ -d "$KMODS_DIR/$k/build" ]]; then echo "$k"; else echo "$k нет-заголовков"; fi
   done
 }
 
@@ -2038,7 +2150,7 @@ components_report() {
     s="${R}✗ не собран${N}"
     [[ -n "$(kernel_gap | awk -v k="$k" '$1 == k')" ]] && s="${R}✗ не собран — пункт 5${N}"
     mod_built_for "$k" && s="${G}✓ собран${N}"
-    [[ -d "/lib/modules/$k/build" ]] || s+=" ${D}(нет заголовков)${N}"
+    [[ -d "$KMODS_DIR/$k/build" ]] || s+=" ${D}(нет заголовков)${N}"
     [[ "$k" == "$running" ]] && s+=" ${D}← работает${N}"
     [[ "$k" == "$newest" && "$k" != "$running" ]] && s+=" ${Y}← загрузится после ребута${N}"
     echo -e "  DKMS $k: $s"
@@ -2059,6 +2171,13 @@ components_report() {
   secure_boot_on && echo -e "  Secure Boot    : ${Y}включён — неподписанный DKMS-модуль не загрузится${N}"
   if grep -qs "^$MOD_NAME" "$MODULES_LOAD_FILE"; then s="${G}настроена${N}"; else s="${Y}нет${N}"; fi
   echo -e "  Автозагрузка   : $s"
+  if kfix_on; then
+    s="${G}включена${N} ${D}— новое ядро без модуля собирается само, раз в 30 минут проверка${N}"
+    kfix_failed && s="${R}не справилась${N}: $(_kfix_get WHY) ${D}— повтор через 6 ч или пункт 5${N}"
+  else
+    s="${D}нет${N}"
+  fi
+  echo -e "  Автосборка     : $s"
   s=$(reboot_reason)
   [[ -n "$s" ]] && { echo ""; warn "$s"; }
   return 0
@@ -2068,13 +2187,9 @@ components_report() {
 mod_log() { printf '%s %s\n' "$(date '+%F %T')" "$*" >> "$MOD_LOG" 2>/dev/null || true; }
 
 components_deps() {
-    if [[ "$os_type" == "deb" ]]; then
-      need_cmds git:git make:build-essential gcc:build-essential dkms:dkms pkg-config:pkg-config \
-        || return 1
-      dpkg -s libmnl-dev &>/dev/null || apt_install libmnl-dev >/dev/null 2>&1 || { err "Не ставится libmnl-dev"; return 1; }
-    else
-      dnf_install libmnl-devel
-    fi
+  need_cmds git:git make:build-essential gcc:build-essential dkms:dkms pkg-config:pkg-config \
+    || return 1
+  dpkg -s libmnl-dev &>/dev/null || apt_install libmnl-dev >/dev/null 2>&1 || { err "Не ставится libmnl-dev"; return 1; }
 }
 
 # Клон тега в каталог $2 (с проверкой, что тег существует).
@@ -2086,9 +2201,9 @@ _git_clone_tag() {
 # из тех, для которых заголовки есть.
 build_kernel() {
   local k
-  [[ -d "/lib/modules/$(uname -r)/build" ]] && { uname -r; return 0; }
+  [[ -d "$KMODS_DIR/$(uname -r)/build" ]] && { uname -r; return 0; }
   for k in $(installed_kernels | sort -Vr); do
-    [[ -d "/lib/modules/$k/build" ]] && { echo "$k"; return 0; }
+    [[ -d "$KMODS_DIR/$k/build" ]] && { echo "$k"; return 0; }
   done
   return 1
 }
@@ -2117,7 +2232,7 @@ _mod_dkms_install_all() {
   _mod_src_patch "$MOD_SRC_DIR"
   dkms add -m "$MOD_NAME" -v "$MOD_DKMS_VER" >/dev/null 2>&1 || true
   for k in $(installed_kernels); do
-    [[ -d "/lib/modules/$k/build" ]] || continue
+    [[ -d "$KMODS_DIR/$k/build" ]] || continue
     if dkms install -m "$MOD_NAME" -v "$MOD_DKMS_VER" -k "$k" --force; then
       built=$((built + 1))
     else
@@ -2184,6 +2299,7 @@ mod_install_tag() {
   _PROTO_PROBE=()
   mod_log "установлен $tag"
   ok "Модуль $tag собран и установлен"
+  kfix_install &>/dev/null || true
 }
 
 _tools_build_install() { make -C "$1" -j"$(nproc)" && make -C "$1" install; }
@@ -2196,7 +2312,7 @@ tools_install_tag() {
   if command -v awg &>/dev/null; then
     bdir="$MOD_BACKUP_DIR/tools-$(tools_tag)-$(date +%Y%m%d-%H%M%S)"
     mkdir -p "$bdir" && cp -a "$(command -v awg)" "$bdir/"
-    command -v ${awg_quick} &>/dev/null && cp -a "$(command -v ${awg_quick})" "$bdir/"
+    command -v awg-quick &>/dev/null && cp -a "$(command -v awg-quick)" "$bdir/"
   fi
   run_step "Сборка amneziawg-tools $tag" _tools_build_install "$tmp/tools/src" || return 1
   hash -r
@@ -2238,14 +2354,14 @@ _ssh_via_awg() {
 
 mod_reload() {
   local units ifaces cmd rc out
-  units=$(systemctl list-units --type=service --state=active --no-legend --plain "${awg_quick}@*" 2>/dev/null | awk '{print $1}' | tr '\n' ' ')
+  units=$(systemctl list-units --type=service --state=active --no-legend --plain '${awg_quick}@*' 2>/dev/null | awk '{print $1}' | tr '\n' ' ')
   ifaces=$(awg_ifaces | tr '\n' ' ')
   echo -e "  ${D}юниты: ${units:-нет}; интерфейсы: ${ifaces:-нет}${N}"
   warn "Туннели лягут на несколько секунд, клиенты переподключатся сами"
   (( AUTO_MODE )) || ask_yes "  Перезагрузить модуль сейчас? [Y/n]: " y || { info "Отменено"; return 1; }
 
   cmd="for u in $units; do systemctl stop \"\$u\"; done
-for i in $ifaces; do ip link show \"\$i\" >/dev/null 2>&1 && { ${awg_quick} down \"\$i\" 2>/dev/null || ip link del \"\$i\"; }; done
+for i in $ifaces; do ip link show \"\$i\" >/dev/null 2>&1 && { awg-quick down \"\$i\" 2>/dev/null || ip link del \"\$i\"; }; done
 rmmod $MOD_NAME || { for u in $units; do systemctl start \"\$u\"; done; exit 3; }
 modprobe $MOD_NAME || exit 4
 for u in $units; do systemctl start \"\$u\"; done
@@ -2313,7 +2429,7 @@ mod_rebuild_all() {
   local k _
   components_deps || return 1
   while read -r k _; do
-    [[ -n "$k" && ! -d "/lib/modules/$k/build" ]] || continue
+    [[ -n "$k" && ! -d "$KMODS_DIR/$k/build" ]] || continue
     run_step "Заголовки ядра $k" ensure_headers "$k" || warn "Заголовков для $k в репозитории нет"
   done < <(kernel_gap)
   run_step "Сборка DKMS под все ядра" _mod_dkms_install_all || return 1
@@ -2323,6 +2439,170 @@ mod_rebuild_all() {
     return 1
   fi
   ok "Модуль собран под все ядра"
+}
+
+# ── Автосборка под новые ядра ─────────────────────────────
+# Ubuntu сама ставит новые ядра (unattended-upgrades). DKMS собирает модуль
+# под них при установке, но если не вышло (нет заголовков, сборка упала) —
+# после перезагрузки сервер остался бы без VPN. Таймер раз в 30 минут (через
+# замок API) смотрит ядра без модуля: ставит им заголовки и собирает. Итог —
+# в KFIX_STATE: бот сообщит «модуль готов — перезагрузи» или причину. Тот же
+# набор ядер после неудачи — не чаще раза в 6 часов: сборка — минуты
+# процессора. Идёт установка пакетов (dpkg, dkms) — проход пропускается, без
+# ожидания замка apt. Сервер уже загрузился в ядро без модуля — после сборки
+# ремонт загружает модуль и поднимает ${AWG_IF}. Сам сервер не перезагружается.
+_kfix_get() { sed -n "s/^$1=//p" "$KFIX_STATE" 2>/dev/null | tail -1; }
+_kfix_num() { local v; v=$(_kfix_get "$1"); [[ "$v" =~ ^[0-9]{1,20}$ ]] && echo "$v" || echo 0; }
+_kfix_set() {  # КЛЮЧ=ЗНАЧЕНИЕ...
+  local kv keys=()
+  mkdir -p "$STATE_DIR"
+  for kv in "$@"; do keys+=("${kv%%=*}"); done
+  { grep -vE "^($(IFS='|'; echo "${keys[*]}"))=" "$KFIX_STATE" 2>/dev/null
+    for kv in "$@"; do printf '%s\n' "${kv//[$'\n\r']/ }"; done; } | write_file "$KFIX_STATE" 600
+}
+
+kfix_on() { [[ -f "$KFIX_ON" ]]; }
+
+# Ядра без модуля одной строкой «k1 k2» (без пометок о заголовках)
+_kfix_kernels() { kernel_gap | awk '{print $1}' | paste -sd' ' -; }
+
+# Первая ошибка из журнала сборки DKMS под ядро (путь к исходнику — без каталогов)
+_kfix_build_why() {  # ядро
+  local f
+  for f in "$DKMS_DIR/$MOD_NAME/$MOD_DKMS_VER/$1/$(uname -m)/log/make.log" \
+           "$DKMS_DIR/$MOD_NAME/$MOD_DKMS_VER/build/make.log"; do
+    [[ -f "$f" ]] || continue
+    grep -m1 -E '(error|Error)' "$f" | sed -E 's#^/[^ :]*/([^/ :]+:[0-9]+)#\1#' | tr -d '\r' | cut -c1-160
+    return 0
+  done
+}
+
+# Последняя автосборка не справилась с теми же ядрами, что и сейчас без модуля
+kfix_failed() {
+  [[ "$(_kfix_get RESULT)" == fail ]] || return 1
+  local ks; ks=$(_kfix_kernels)
+  [[ -n "$ks" && "$(_kfix_get GAP)" == "$ks" ]]
+}
+
+# Новое ядро, в которое сервер загрузится после перезагрузки, — и модуль под него
+# уже собран: остаётся перезагрузиться
+kernel_ready_new() {
+  local running newest
+  running=$(uname -r); newest=$(installed_kernels | tail -1)
+  [[ -n "$newest" && "$newest" != "$running" ]] || return 0
+  [[ "$(printf '%s\n%s\n' "$running" "$newest" | sort -V | tail -1)" == "$newest" ]] || return 0
+  mod_built_for "$newest" && echo "$newest"
+  return 0
+}
+
+mod_autofix() {  # [force] — force: не ждать 6 часов после неудачи
+  local ks left k nohdr why="" e now running
+  command -v dkms &>/dev/null && [[ -d "$MOD_SRC_DIR" ]] || return 0
+  mkdir -p "$STATE_DIR" && touch "$KFIX_HEAL" 2>/dev/null
+  ks=$(_kfix_kernels)
+  if [[ -z "$ks" ]]; then
+    [[ "$(_kfix_get RESULT)" == fail ]] && _kfix_set "RESULT=" "GAP=" "WHY="
+    return 0
+  fi
+  now=$(date +%s)
+  if [[ "${1:-}" != force && "$(_kfix_get RESULT)" == fail && "$(_kfix_get GAP)" == "$ks" ]] \
+     && (( now - $(_kfix_num AT) < KFIX_RETRY )); then
+    info "Ядро $ks без модуля: прошлая сборка не удалась ($(_kfix_get WHY)) — повтор позже"
+    return 0
+  fi
+  if pgrep -x dpkg &>/dev/null || pgrep -x dkms &>/dev/null; then
+    info "Идёт установка пакетов — соберу модуль при следующей проверке"
+    return 0
+  fi
+  mod_log "=== автосборка: ядра без модуля: $ks"
+  info "Ядро без модуля AWG: $ks — собираю"
+  _mod_src_patch "$MOD_SRC_DIR"
+  dkms add -m "$MOD_NAME" -v "$MOD_DKMS_VER" >/dev/null 2>&1 || true
+  while read -r k nohdr; do
+    [[ -n "$k" ]] || continue
+    if [[ -n "$nohdr" ]]; then
+      if ensure_headers "$k"; then
+        mod_log "$k: заголовки поставлены"
+      else
+        why+="${why:+; }$k: заголовки ядра не поставились (linux-headers-$k)"
+        mod_log "$k: заголовки не поставились"; continue
+      fi
+    fi
+    if dkms install -m "$MOD_NAME" -v "$MOD_DKMS_VER" -k "$k" --force >>"$MOD_LOG" 2>&1; then
+      mod_log "$k: модуль собран"
+    else
+      e=$(_kfix_build_why "$k")
+      why+="${why:+; }$k: сборка не удалась${e:+ — $e}"
+      mod_log "$k: сборка не удалась${e:+ — $e}"
+    fi
+  done < <(kernel_gap)
+  left=$(_kfix_kernels)
+  if [[ -n "$left" ]]; then
+    _kfix_set "RESULT=fail" "GAP=$left" "WHY=${why:-модуль не собрался}" "AT=$now"
+    log_info "модуль: автосборка под $left не удалась — ${why:-?}"
+    err "Модуль не собран под ядро $left: ${why:-причина в $MOD_LOG}"
+    return 1
+  fi
+  _kfix_set "RESULT=ok" "GAP=" "WHY=" "AT=$now" "BUILT=$ks"
+  log_info "модуль: собран под новые ядра $ks"
+  ok "Модуль AWG собран под ядро $ks"
+  running=$(uname -r)
+  # Сервер уже работает на этом ядре без модуля (перезагрузился раньше сборки)
+  if [[ " $ks " == *" $running "* ]] && ! mod_loaded; then
+    info "Сервер работает на этом ядре без модуля — загружаю модуль и поднимаю ${AWG_IF}"
+    do_repair >>"$MOD_LOG" 2>&1 || true
+    if mod_loaded; then ok "Модуль загружен"; else err "Модуль не загрузился — dmesg | tail -20"; fi
+    if server_exists; then if iface_up; then ok "${AWG_IF} поднят"; else err "${AWG_IF} не поднялся — Сервер → Починить"; fi; fi
+  fi
+  return 0
+}
+
+# Таймер автосборки. Ставится вместе с модулем (и обновлением Тулзы у тех,
+# у кого модуль уже есть); без DKMS и исходников модуля — не нужен.
+kfix_install() {
+  command -v dkms &>/dev/null && [[ -d "$MOD_SRC_DIR" ]] || return 0
+  write_unit "${KFIX_TIMER%.timer}.service" <<EOF || return 1
+[Unit]
+Description=AWG Toolza — модуль AWG под новые ядра
+After=network-online.target
+
+[Service]
+Type=oneshot
+Nice=10
+Environment=API_LOCK_WAIT=600
+TimeoutStartSec=3600
+ExecStart=$SCRIPT_PATH api module autofix
+EOF
+  write_unit "$KFIX_TIMER" <<'EOF' || return 1
+[Unit]
+Description=AWG Toolza — проверка: модуль AWG под все ядра, раз в 30 минут
+
+[Timer]
+OnBootSec=120
+OnUnitActiveSec=1800
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target
+EOF
+  systemctl enable --now "$KFIX_TIMER" &>/dev/null || { warn "Таймер автосборки модуля не включился"; return 1; }
+  mkdir -p "$STATE_DIR" && touch "$KFIX_ON" "$KFIX_HEAL"
+}
+
+kfix_remove() {
+  remove_unit "$KFIX_TIMER" "${KFIX_TIMER%.timer}.service"
+  rm -f "$KFIX_ON" "$KFIX_HEAL" "$KFIX_STATE"
+}
+
+# Таймер молчит дольше трёх часов (сброшен, заглох) — перезапустить
+kfix_watchdog() {
+  local age
+  kfix_on || return 0
+  [[ -f "$KFIX_HEAL" ]] || { touch "$KFIX_HEAL" 2>/dev/null; return 0; }
+  age=$(( $(date +%s) - $(stat -c %Y "$KFIX_HEAL" 2>/dev/null || echo 0) ))
+  (( age < 10800 )) && return 0
+  touch "$KFIX_HEAL"
+  timer_heal "$KFIX_TIMER"
 }
 
 mod_backups() { ls -1t "$MOD_BACKUP_DIR"/src-*.tar.gz 2>/dev/null || true; }
@@ -3018,7 +3298,7 @@ do_install() {
     fi
   fi
 
-  if [[ -d "/lib/modules/$running/build" ]]; then
+  if [[ -d "$KMODS_DIR/$running/build" ]]; then
     cur=$(mod_tag)
     tag=$(resolve_tag mod)
     if [[ "${cur#≈}" == "$tag" ]] && mod_built_for "$running"; then
@@ -3109,14 +3389,14 @@ awg_diagnose_up() {
 
 awg_up_diag() {
   local out rc=0
-  out=$(${awg_quick} up "$SERVER_CONF" 2>&1) || rc=$?
+  out=$(awg-quick up "$SERVER_CONF" 2>&1) || rc=$?
   if (( rc != 0 )) && [[ "$out" == *"already exists"* ]] && iface_up; then
-    ${awg_quick} down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
-    rc=0; out=$(${awg_quick}${awg_quick} up "$SERVER_CONF" 2>&1) || rc=$?
+    awg-quick down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
+    rc=0; out=$(awg-quick up "$SERVER_CONF" 2>&1) || rc=$?
   fi
   (( rc == 0 )) && { log_info "$AWG_IF поднят"; return 0; }
-  log_err "${awg_quick} up rc=$rc: $(tr '\n' ';' <<< "$out")"
-  echo -e "  ${D}── ${awg_quick} up ──${N}"
+  log_err "awg-quick up rc=$rc: $(tr '\n' ';' <<< "$out")"
+  echo -e "  ${D}── awg-quick up ──${N}"
   sed 's/^/  │ /' <<< "$out"
   awg_diagnose_up "$out"
   return "$rc"
@@ -3204,7 +3484,7 @@ conf_uplink_sync() {  # [force]
   [[ "${1:-}" != force ]] && ip link show "$old" &>/dev/null && return 1
   if iface_up; then
     up=1
-    ${awg_quick} down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
+    awg-quick down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
   fi
   sed -i -E "/^Post(Up|Down) *=/ s#(POSTROUTING -s [^ ]+ -o )${old//./\\.}( -j MASQUERADE)#\1$dev\2#g" "$SERVER_CONF" \
     && [[ "$(conf_uplink)" == "$dev" ]] || rc=1
@@ -3253,7 +3533,7 @@ server_write() {
 
 # Поднять созданный сервер, открыть порт, включить автозапуск.
 server_start_new() {
-  ${awg_quick} down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
+  awg-quick down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
   awg_up_diag || return 1
   ufw_open "$S_PORT/udp" AmneziaWG
   ufw_forward_accept
@@ -3600,8 +3880,8 @@ server_reboot() {
 # ── Перезапуск и ремонт ───────────────────────────────────
 do_restart() {
   server_exists || { err "Сервер не создан"; return 1; }
-  info "Перезапуск $AWG_IF..."
-  server_restart && ok "$AWG_IF перезапущен"
+  info "Перезапуск ${AWG_IF}..."
+  server_restart && ok "${AWG_IF} перезапущен"
 }
 
 REPAIR_ISSUES=0 REPAIR_FIXED=0
@@ -3614,8 +3894,13 @@ _fixed() { REPAIR_FIXED=$((REPAIR_FIXED + 1)); ok "$1"; }
 # ufw с MANAGE_BUILTINS=yes или iptables -F, и обфускатор остаётся без NAT.
 _repair_firewall() {
   local p st on=0 what tag
-  for what in AWG обфускатора; do
+  local presets=()
+  wgobf_installed && mapfile -t presets < <(wgobf_presets)
+  for what in AWG обфускатора ${presets[@]+"${presets[@]/#/p:}"}; do
     if [[ "$what" == AWG ]]; then server_exists || continue; p=$(server_port); tag=AmneziaWG
+    elif [[ "$what" == p:* ]]; then
+      _wgobf_preset "${what#p:}" || continue
+      p="$PP_PORT"; tag=$(_wgobf_preset_tag "${what#p:}"); what="профиля ${what#p:}"
     else wgobf_installed || continue; p=$(wgobf_get PORT); tag="$WGOBF_TAG"; fi
     st=$(ufw_port_state "$p/udp")
     case "$st" in
@@ -4015,7 +4300,7 @@ server_reset() {
   server_exists || { info "Сервер не создан"; return 0; }
   auto_backup reset || warn "Авто-бэкап не удался"
   tunnels_panic_reset quiet
-  ${awg_quick} down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
+  awg-quick down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
   rm -f "$SERVER_CONF" "$SERVER_CONF".bak.* "$SERVER_CONF".pre_* "$CLIENT_DIR"/*_awg[23].conf
   rm -f "$TRAFFIC_DB" "$TRAFFIC_DB.lock"
   ufw_delete_matching AmneziaWG
@@ -4156,7 +4441,7 @@ client_reissue() {  # имя
     awg set "$AWG_IF" peer "$old" remove 2>/dev/null
     awg set "$AWG_IF" peer "$pub" preshared-key <(printf '%s\n' "$psk") \
       allowed-ips "$(clients_tsv | awk -F'\t' -v k="$pub" '$2 == k {print $3; exit}')" \
-      || warn "Ядро не приняло новый ключ — перезапусти $AWG_IF"
+      || warn "Ядро не приняло новый ключ — перезапусти ${AWG_IF}"
   fi
   [[ -f "$TRAFFIC_DB" ]] && { py traffic-rekey "$TRAFFIC_DB" "$old" "$pub" || warn "Счётчики трафика начнутся заново"; }
   rm -f "$EXPIRE_STATE_DIR/warn1h_${old//[^A-Za-z0-9]/_}"
@@ -5065,7 +5350,7 @@ _expire_esc() { local s="${1//&/&amp;}"; s="${s//</&lt;}"; printf '%s' "${s//>/&
 
 _expire_sync() {
   local stripped
-  stripped=$(${awg_quick} strip "$AWG_IF" 2>/dev/null) \
+  stripped=$(awg-quick strip "$AWG_IF" 2>/dev/null) \
     && awg syncconf "$AWG_IF" <(printf '%s\n' "$stripped") 2>>"$EXPIRE_LOG"
 }
 
@@ -5281,7 +5566,7 @@ expire_fmt() {  # unix-время → «31.12.2026 23:59 (через 3д 4ч)»
 _expire_apply() {
   local stripped
   iface_up || return 0
-  stripped=$(${awg_quick} strip "$AWG_IF" 2>/dev/null) && awg syncconf "$AWG_IF" <(printf '%s\n' "$stripped")
+  stripped=$(awg-quick strip "$AWG_IF" 2>/dev/null) && awg syncconf "$AWG_IF" <(printf '%s\n' "$stripped")
 }
 
 # Строки трафика для меню: «имя|лимит|период|по лимиту|за месяц|сегодня|причина».
@@ -5755,9 +6040,9 @@ tunnel_peers_forget() {
 # Функции ниже работают и в служебных скриптах (emit_script), поэтому
 # опираются только на константы и базовые помощники.
 RT_FUNCS=(valid_ip valid_cidr conf_iface_get server_net ipt_add ipt_ins ipt_del
-          ipt_del_grep ipt_del_tagged rp_filter_loose rt_fw_up rt_fw_down rt_up rt_down
+          ipt_del_grep ipt_del_tagged rp_filter_loose rt_local_rule rt_fw_up rt_fw_down rt_up rt_down
           rt_rules_clear rt_rules_file rt_fail_name rt_fail_mode rt_fail_route rt_tunnel_on rt_table_live rt_release_held
-          SERVER_CONF AWG_IF WGOBF_IF WGOBF_STATE TUNFAIL_CONF TUNFAIL_LOG WARP_STATE XRAY_STATE
+          RT_LOCAL_PRIO SERVER_CONF AWG_IF WGOBF_IF WGOBF_STATE TUNFAIL_CONF TUNFAIL_LOG WARP_STATE XRAY_STATE
           EXITS_STATE T2S_UNIT T2S_TABLE WARP_TABLE XRAY_TABLE EXITS_TABLE EXITS_TABLE_BASE EXITS_TABLE_MAX)
 
 # ── Если туннель упал ─────────────────────────────────────
@@ -5838,6 +6123,21 @@ rt_rules_file() {  # файл таблица
   return 0
 }
 
+# Трафик к самим клиентам VPN (подсети ${AWG_IF} и wgobf0) — по main, мимо таблиц
+# туннелей: иначе клиент в туннеле не достучится до соседа, а ответ соседу
+# уйдёт в туннель. suppress_prefixlength 0 — маршрут по умолчанию из main не
+# берётся: нет интерфейса клиентов — пакет идёт дальше по правилам, как раньше.
+rt_local_rule() {  # подсеть...
+  local net rules
+  rules=$(ip rule show 2>/dev/null)
+  for net in "$@"; do
+    valid_cidr "$net" || continue
+    [[ "$rules" == *"to $net lookup main suppress_prefixlength 0"* ]] && continue
+    ip rule add to "$net" lookup main suppress_prefixlength 0 priority "$RT_LOCAL_PRIO" || true
+  done
+  return 0
+}
+
 # NAT и FORWARD между ${AWG_IF} и туннелем. Правила помечены «awg2-tun-<dev>».
 rt_fw_up() {  # устройство [nonat]
   local dev="$1" net wnet tag="awg2-tun-$1"
@@ -5845,6 +6145,7 @@ rt_fw_up() {  # устройство [nonat]
   # Подсеть WG + обфускатора: его MASQUERADE («всё, что не в wgobf0») стоит в конце
   wnet=$(sed -n 's/^NET=//p' "$WGOBF_STATE" 2>/dev/null | head -1)
   valid_cidr "$wnet" || wnet=""
+  rt_local_rule "$net" "$wnet"
   # nonat — устройство должно видеть адреса клиентов (inbound tun Xray
   # выбирает выход клиента по его адресу); клиентам обфускатора — RETURN до их NAT
   if [[ "${2:-}" == nonat ]]; then
@@ -6165,9 +6466,16 @@ _wgcf_register() {
 }
 
 _wgcf_generate() {
+  local keep=""
+  # Найденный узел и обфускация (поиск, «Подобрать обфускацию») переживают
+  # перевыпуск профиля — ключ Warp+, переустановка
+  if [[ -f "$WARP_CONF" ]] && grep -q '^Endpoint' "$WARP_CONF" && mktmp keep; then cp "$WARP_CONF" "$keep"; fi
   (cd "$WARP_DIR" && wgcf generate) >/dev/null 2>&1 && [[ -f "$WARP_PROFILE" ]] \
     || { err "wgcf generate не сработал"; return 1; }
   install -m 600 "$WARP_PROFILE" "$WARP_CONF"
+  if [[ -n "$keep" ]] && py warp-merge "$WARP_CONF" "$keep" &>/dev/null; then
+    py warp-merge "$WARP_PROFILE" "$keep" &>/dev/null || true
+  fi
   ok "Профиль: $WARP_CONF"
 }
 
@@ -6464,6 +6772,26 @@ warp_failover() {
   echo failed > "$WARP_STATE.failed"
 }
 
+# Автопилот: WARP молчит — другой узел той же страны (awg2 api warp endpoint auto:
+# скан и перенос в профиль), не чаще раза в WARP_AUTOPILOT_GAP секунд. Клиенты
+# к этому времени уже напрямую. 0 — узел найден и записан в профиль.
+_warp_autopilot() {
+  local now last
+  [[ -f "$WARP_AUTOPILOT" && -x "$WARPSCOUT_BIN" && -x "$SCRIPT_PATH" ]] || return 1
+  [[ "$(cat "$WARP_BACKEND_FILE" 2>/dev/null)" != usque ]] || return 1
+  now=$(date +%s); last=$(cat "$WARP_AUTOPILOT_LAST" 2>/dev/null || echo 0)
+  [[ "$last" =~ ^[0-9]+$ ]] || last=0
+  (( now - last >= WARP_AUTOPILOT_GAP )) || return 1
+  echo "$now" > "$WARP_AUTOPILOT_LAST"
+  echo "$(date '+%F %T') AUTOPILOT: WARP не отвечает — ищу другой узел" >> "$WARP_HEALTH_LOG"
+  if timeout 900 "$SCRIPT_PATH" api warp endpoint auto >/dev/null 2>&1; then
+    echo "$(date '+%F %T') AUTOPILOT: новый узел $(awk -F' = ' '/^Endpoint/{print $2; exit}' "$WARP_CONF")" >> "$WARP_HEALTH_LOG"
+    return 0
+  fi
+  echo "$(date '+%F %T') AUTOPILOT: рабочий узел не найден — WARP вернётся сам, когда ответит" >> "$WARP_HEALTH_LOG"
+  return 1
+}
+
 warp_health_recover() {
   local r="$WARP_HEALTH_RETRY" n i src
   n=$(( $(cat "$r" 2>/dev/null || echo 0) + 1 ))
@@ -6479,7 +6807,12 @@ warp_health_recover() {
     if ! { ip link show "$WARP_IF" &>/dev/null && warp_ping; }; then warp_failover; return 0; fi
   else
     WARP_NO_RT=1 warp_wg_bringup 2>/dev/null || return 0
-    if ! warp_ping; then ip link del "$WARP_IF" 2>/dev/null; return 0; fi
+    if ! warp_ping; then
+      ip link del "$WARP_IF" 2>/dev/null
+      # Узел так и молчит — автопилот ищет другой: следующая попытка пойдёт через него
+      _warp_autopilot || true
+      return 0
+    fi
     src=$(ip -4 -o addr show dev "$WARP_IF" 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $4; exit}')
     rt_up "$WARP_IF" "$WARP_TABLE" "$WARP_PEERS" "$src" || { warp_failover; return 0; }
   fi
@@ -6516,13 +6849,17 @@ warp_health_run() {
   else
     echo "$(date '+%F %T') FAILOVER: клиенты идут напрямую, WARP вернётся сам" >> "$WARP_HEALTH_LOG"
   fi
+  # Автопилот: клиенты уже не ждут — другой узел и сразу попытка вернуть WARP
+  if _warp_autopilot; then warp_health_recover; fi
+  return 0
 }
 
 _warp_health_emit() {
   emit_script "$WARP_HEALTH_SCRIPT" 'warp_health_run' WARP_IF WARP_TABLE WARP_STATE WARP_CONF WARP_PEERS \
     WARP_BACKEND_FILE WARP_HEALTH_LOG WARP_HEALTH_FAILS WARP_HEALTH_RETRY XRAY_IF XRAY_UNIT T2S_UNIT EXITS_UNIT "${RT_FUNCS[@]}" \
+    SCRIPT_PATH WARPSCOUT_BIN WARP_AUTOPILOT WARP_AUTOPILOT_LAST WARP_AUTOPILOT_GAP \
     unit_active warp_is_up xray_is_up t2s_is_up exits_is_up tunnel_conflict \
-    warp_awg_params warp_wg_bringup warp_ping warp_failover warp_health_recover warp_health_run
+    warp_awg_params warp_wg_bringup warp_ping warp_failover _warp_autopilot warp_health_recover warp_health_run
 }
 
 warp_health_on() {
@@ -6552,7 +6889,8 @@ EOF
 
 warp_health_off() {
   remove_unit awg-warp-healthcheck.timer awg-warp-healthcheck.service
-  rm -f "$WARP_HEALTH_SCRIPT" "$WARP_HEALTH_FAILS" "$WARP_HEALTH_RETRY"
+  # Автопилот живёт в health-check: без него он не работает
+  rm -f "$WARP_HEALTH_SCRIPT" "$WARP_HEALTH_FAILS" "$WARP_HEALTH_RETRY" "$WARP_AUTOPILOT" "$WARP_AUTOPILOT_LAST"
 }
 
 # ── warpscout: поиск рабочего endpoint ────────────────────
@@ -6600,51 +6938,188 @@ warpscout_update() {
   else ok "warpscout ${was:+$was → }$now"; fi
 }
 
-# Скан warpscout: в stdout — его вывод без цветов. Каталог — свой: туда же он
+# Запуск warpscout: в stdout — его вывод без цветов. Каталог — свой: туда же он
 # пишет отчёт скана (иначе — в текущий, хоть в /), отчёты не копятся.
-_warpscout_scan() {
-  ( cd "$WARPSCOUT_DIR" && HOME="${HOME:-/root}" "$WARPSCOUT_BIN" scan -p awg -a "$WARPSCOUT_ACCOUNT" "$@" ) \
-    2>&1 </dev/null | sed 's/\x1b\[[0-9;?]*[A-Za-z]//g' | tr -d '\r'
+# WS_TIMEOUT — предел в секундах: по нему SIGINT, и find-junk отдаёт лучшее найденное.
+_warpscout_run() {
+  (
+    cd "$WARPSCOUT_DIR" || exit 1
+    if [[ -n "${WS_TIMEOUT:-}" ]]; then HOME="${HOME:-/root}" timeout -s INT "$WS_TIMEOUT" "$WARPSCOUT_BIN" "$@"
+    else HOME="${HOME:-/root}" "$WARPSCOUT_BIN" "$@"; fi
+  ) 2>&1 </dev/null | sed 's/\x1b\[[0-9;?]*[A-Za-z]//g' | tr -d '\r'
   rm -f "$WARPSCOUT_DIR"/warpscout-report-*.txt 2>/dev/null
   return 0
 }
 
-# Лучший endpoint по замерам warpscout → сразу в профиль. $1 — страна (DE, NL...).
-# Ответ — строка «IP:порт» (последняя такая: новые версии печатают ход скана и
-# после него). Пусто — ещё раз (сбой сети на миг), потом — его же слова о причине.
+# Ключей -P, -conf, -gen-i1 и find-junk нет у старых сборок: не узнала ключ —
+# поставить последнюю и повторить. Обновление — раз в 10 минут, не на каждый скан.
+_warpscout_go() {
+  local out mark="$WARPSCOUT_DIR/.updated"
+  out=$(_warpscout_run "$@")
+  if grep -qE 'flag provided but not defined|unknown (command|subcommand)' <<< "$out" \
+     && [[ -z "$(find "$mark" -mmin -10 2>/dev/null)" ]]; then
+    touch "$mark"
+    info "Этой сборке warpscout не хватает нужных ключей — ставлю последнюю..." >&2
+    _warpscout_install >&2 && out=$(_warpscout_run "$@")
+  fi
+  printf '%s\n' "$out"
+}
+
+_warpscout_scan() { _warpscout_go scan -p awg -a "$WARPSCOUT_ACCOUNT" "$@"; }
+
+# Обфускация профиля WARP → ключи скана: узлы проверяются с тем, с чем поднимется
+# warp0. Нет её в профиле — сканер берёт свою (и она уйдёт в профиль с узлом).
+WS_ARGS=()
+_warpscout_param_args() {
+  local line k v
+  WS_ARGS=()
+  while IFS= read -r line; do
+    k="${line%% = *}"; v="${line#* = }"
+    case "$k" in
+      Jc) WS_ARGS+=(-jc "$v") ;; Jmin) WS_ARGS+=(-jmin "$v") ;; Jmax) WS_ARGS+=(-jmax "$v") ;; I1) WS_ARGS+=(-i1 "$v") ;;
+    esac
+  done < <(warp_awg_params)
+}
+
+# Обфускация профиля одной строкой: «Jc 6 · Jmin 10 · Jmax 50 · I1»; нет — пусто
+warp_obfs_line() {
+  local line k v out=()
+  while IFS= read -r line; do
+    k="${line%% = *}"; v="${line#* = }"
+    if [[ "$k" == I[1-5] ]]; then out+=("$k"); else out+=("$k $v"); fi
+  done < <(warp_awg_params)
+  (( ${#out[@]} )) || return 0
+  printf '%s' "${out[0]}"
+  (( ${#out[@]} > 1 )) && printf ' · %s' "${out[@]:1}"
+  echo
+}
+
+# Страна поиска: две буквы — запомнить (её держит и автопилот), пусто — любая,
+# auto — запомненная. Итог — в WS_CC.
+WS_CC=""
+_warp_country() {
+  local cc="${1:-}"
+  if [[ "$cc" == auto ]]; then
+    cc=$(cat "$WARP_SCOUT_COUNTRY" 2>/dev/null || true)
+    [[ "$cc" =~ ^[A-Z]{2}$ ]] || cc=""
+  else
+    [[ -z "$cc" || "$cc" =~ ^[A-Za-z]{2}$ ]] || { err "Страна — две буквы (DE, NL)"; return 1; }
+    cc="${cc^^}"
+    mkdir -p "$WARP_DIR"
+    if [[ -n "$cc" ]]; then echo "$cc" > "$WARP_SCOUT_COUNTRY"; else rm -f "$WARP_SCOUT_COUNTRY"; fi
+  fi
+  WS_CC="$cc"
+}
+
+# Найденное сканером → в профиль: ключи и адрес свои, узел и обфускация — сканера
+# (py warp-merge). warp0 поднят: обфускация та же — новый адрес на ходу, другая —
+# warp0 заново (тип интерфейса wireguard ↔ amneziawg меняется только так).
+# 0 — применено, 2 — не вышло (повтор скана не поможет).
+warp_apply_found() {  # конфиг warpscout
+  local was now ep
+  was=$(warp_awg_params)
+  py warp-merge "$WARP_CONF" "$1" || { err "Конфиг сканера не разобран"; return 2; }
+  [[ -f "$WARP_PROFILE" ]] && py warp-merge "$WARP_PROFILE" "$1" &>/dev/null
+  now=$(warp_awg_params)
+  ep=$(awk -F' = ' '/^Endpoint/{print $2; exit}' "$WARP_CONF")
+  if warp_is_up; then
+    if [[ "$was" == "$now" ]]; then
+      _warp_endpoint_live "$ep"
+    else
+      ip link del "$WARP_IF" 2>/dev/null
+      warp_wg_bringup || { err "warp0 не поднялся с новой обфускацией — профиль: $WARP_CONF"; return 2; }
+    fi
+  fi
+  ok "Endpoint: $ep"
+  [[ "$was" == "$now" ]] || ok "Обфускация AmneziaWG: $(warp_obfs_line)"
+  return 0
+}
+
+# Скан с конфигом лучшего узла (-conf; -P — без узлов, которые DPI рвёт посреди
+# сессии): найденное — сразу в профиль. 0 — применено, 1 — рабочих узлов нет
+# (вывод сканера — в WS_OUT), 2 — найдено, но не применилось.
+WS_OUT=""
+_warp_scan_apply() {
+  rm -f "$WARPSCOUT_FOUND"
+  WS_OUT=$(_warpscout_scan -P "$@" -conf "$WARPSCOUT_FOUND")
+  [[ -s "$WARPSCOUT_FOUND" ]] || return 1
+  warp_apply_found "$WARPSCOUT_FOUND"
+  local rc=$?
+  rm -f "$WARPSCOUT_FOUND"
+  return "$rc"
+}
+
+# Лучший узел по замерам warpscout → в профиль, вместе с обфускацией AmneziaWG, с
+# которой он прошёл. $1 — страна (DE, NL…), пусто — любая, auto — как в прошлый
+# раз (автопилот). Пусто — ещё раз (сбой сети на миг), потом — его же слова о причине.
 warp_endpoint_best() {
-  local best="" out="" try
+  local try rc
   [[ "$(warp_backend)" == wg ]] || { err "Только для бэкенда wg"; return 1; }
-  [[ -z "${1:-}" || "$1" =~ ^[A-Za-z]{2}$ ]] || { err "Страна — две буквы (DE, NL)"; return 1; }
+  _warp_country "${1:-}" || return 1
   _warpscout_ready || return 1
+  _warpscout_param_args
   for try in 1 2; do
-    if (( try == 1 )); then info "Сканирую (до минуты)..."; else info "Пусто — сканирую ещё раз..."; fi
-    out=$(_warpscout_scan -best ${1:+-country "${1^^}"})
-    best=$(grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}:[0-9]+$' <<< "$out" | tail -1 || true)
-    [[ -n "$best" ]] && break
+    if (( try == 1 )); then info "Сканирую (минута-две)..."; else info "Пусто — сканирую ещё раз..."; fi
+    _warp_scan_apply "${WS_ARGS[@]}" ${WS_CC:+-country "$WS_CC"}
+    rc=$?
+    (( rc == 1 )) || return "$(( rc ? 1 : 0 ))"
   done
-  if [[ -z "$best" ]]; then
-    err "warpscout не нашёл рабочий endpoint${1:+ в стране ${1^^}} — его вывод:"
-    _warpscout_tail <<< "$out"
-    info "WARP при этом может работать и на текущем endpoint. Не помогает — «Обновить скаут»"
+  err "warpscout не нашёл рабочий endpoint${WS_CC:+ в стране $WS_CC} — его вывод:"
+  _warpscout_tail <<< "$WS_OUT"
+  info "WARP при этом может работать и на текущем endpoint. Не помогает — «Подобрать обфускацию»"
+  return 1
+}
+
+# «Подобрать обфускацию»: сначала готовые первые пакеты I1 — они решают чаще
+# всего, потом перебор мусорных пакетов find-junk (до WARP_JUNK_TIME секунд; по
+# SIGINT он отдаёт лучший набор). Найденное — в профиль, как при поиске узла.
+WARP_I1_KINDS=(quic dns stun sip random)
+warp_obfs_find() {  # [страна|auto]
+  local g rc f args=()
+  [[ "$(warp_backend)" == wg ]] || { err "Только для бэкенда wg"; return 1; }
+  _warp_country "${1:-auto}" || return 1
+  _warpscout_ready || return 1
+  for g in "${WARP_I1_KINDS[@]}"; do
+    info "Первый пакет «$g»: сканирую${WS_CC:+ в стране $WS_CC} (минута-две)..."
+    _warp_scan_apply -gen-i1 "$g" ${WS_CC:+-country "$WS_CC"}
+    rc=$?
+    (( rc == 0 )) && { ok "Подошёл первый пакет «$g»"; return 0; }
+    (( rc == 2 )) && return 1
+    warn "«$g» — рабочих узлов нет"
+  done
+  info "Готовые первые пакеты не прошли — подбираю мусорные пакеты перебором (до $(( WARP_JUNK_TIME / 60 )) минут)..."
+  mktmp f || return 1
+  WS_TIMEOUT="$WARP_JUNK_TIME" _warpscout_go find-junk -gen-i1 random -plain -a "$WARPSCOUT_ACCOUNT" > "$f"
+  mapfile -t args < <(py ws-junk "$f" 2>/dev/null)
+  if (( ! ${#args[@]} )); then
+    err "Перебор не нашёл рабочий набор — вывод warpscout:"
+    _warpscout_tail < "$f"
+    info "Сеть режет WARP по WireGuard целиком — остаётся бэкенд usque (MASQUE): «Сменить бэкенд»"
     return 1
   fi
-  warp_endpoint_set "$best"
+  info "Набор найден — выбираю узел с ним..."
+  _warp_scan_apply "${args[@]}" ${WS_CC:+-country "$WS_CC"}
+  rc=$?
+  (( rc == 0 )) && { ok "Обфускация подобрана перебором"; return 0; }
+  (( rc == 1 )) && { err "С найденным набором узел не прошёл повторную проверку — вывод warpscout:"; _warpscout_tail <<< "$WS_OUT"; }
+  return 1
+}
+
+_warp_endpoint_live() {  # ip:порт → поднятому warp0
+  local pub
+  pub=$("$(warp_tool)" show "$WARP_IF" peers 2>/dev/null | head -1)
+  [[ -n "$pub" ]] && "$(warp_tool)" set "$WARP_IF" peer "$pub" endpoint "$1"
 }
 
 warp_endpoint_set() {  # ip:порт
-  local pub
   [[ "$1" =~ ^[0-9.]+:[0-9]+$ ]] || { err "Endpoint — IP:порт, а не «$1»"; return 1; }
   sed -i "s|^Endpoint = .*|Endpoint = $1|" "$WARP_CONF" "$WARP_PROFILE" 2>/dev/null
-  if warp_is_up; then
-    pub=$("$(warp_tool)" show "$WARP_IF" peers | head -1)
-    [[ -n "$pub" ]] && "$(warp_tool)" set "$WARP_IF" peer "$pub" endpoint "$1"
-  fi
+  if warp_is_up; then _warp_endpoint_live "$1"; fi
   ok "Endpoint: $1"
 }
 
 warp_find_endpoint() {
-  local c country rep lines=() i out
+  local c country rep lines=() i out ip
   [[ "$(warp_backend)" == wg ]] || { warn "Только для бэкенда wg"; return 0; }
   echo -e "  ${C}1)${N} Найти лучший и применить"
   echo -e "  ${C}2)${N} Показать список и выбрать"
@@ -6655,15 +7130,39 @@ warp_find_endpoint() {
     return
   fi
   _warpscout_ready || return 1
-  info "Сканирую (до минуты)..."
+  _warpscout_param_args
+  info "Сканирую (минута-две)..."
   mktmp rep || return 1
-  out=$(_warpscout_scan -plain -o "$rep")
+  out=$(_warpscout_scan -P "${WS_ARGS[@]}" -plain -o "$rep")
   mapfile -t lines < <(grep -oE '[0-9]{1,3}(\.[0-9]{1,3}){3}:[0-9]+' "$rep" 2>/dev/null | sort -u)
   (( ${#lines[@]} )) || { err "Рабочих endpoint не найдено — вывод warpscout:"; _warpscout_tail <<< "$out"; return 1; }
   for i in "${!lines[@]}"; do printf "  %2d) %s\n" "$((i + 1))" "${lines[$i]}"; done
   read_choice c "${C}  Выбор (0 — отмена): ${N}" 0 "${#lines[@]}" 0
   (( c == 0 )) && return 0
-  warp_endpoint_set "${lines[$((c - 1))]}"
+  ip="${lines[$((c - 1))]}"
+  # Обфускация узла — та, с которой его проверили: конфиг для этого адреса
+  info "Проверяю ${ip%:*} ещё раз..."
+  _warp_scan_apply "${WS_ARGS[@]}" -target "${ip%:*}" && return 0
+  err "Повторная проверка ${ip%:*} не прошла — выбери другой или «Найти лучший»"
+  return 1
+}
+
+# Автопилот: health-check увидел, что WARP молчит, — клиенты уже напрямую, а он
+# ищет другой узел той же страны и пробует вернуть WARP сразу. Работает вместе с
+# health-check: выключили его — выключен и автопилот.
+warp_autopilot() {  # on|off
+  case "${1:-}" in
+    on)
+      [[ "$(warp_backend)" == wg ]] || { err "Автопилот — только для бэкенда wg"; return 1; }
+      warp_configured || { err "WARP не настроен"; return 1; }
+      mkdir -p "$WARP_DIR"; : > "$WARP_AUTOPILOT"
+      unit_active awg-warp-healthcheck.timer || warp_health_on >/dev/null || return 1
+      _warp_health_emit || return 1
+      ok "Автопилот включён: WARP перестал отвечать — клиенты напрямую, а он ищет другой узел$(
+        [[ -s "$WARP_SCOUT_COUNTRY" ]] && echo " в стране $(cat "$WARP_SCOUT_COUNTRY")") и возвращает WARP" ;;
+    off) rm -f "$WARP_AUTOPILOT"; ok "Автопилот выключен" ;;
+    *) err "Автопилот: on | off"; return 1 ;;
+  esac
 }
 
 # ── Бэкенд, статус, удаление ──────────────────────────────
@@ -6694,7 +7193,7 @@ warp_set_backend() {  # wg|usque — с установкой, если нужн�
 }
 
 warp_status() {
-  local be trace st colo wip n total
+  local be trace st colo wip n total o cc
   be=$(warp_backend)
   echo -e "  Бэкенд    : ${W}$be${N}"
   if warp_is_up; then
@@ -6716,6 +7215,15 @@ warp_status() {
   fi
   if unit_active awg-warp-healthcheck.timer; then echo -e "  Health    : ${G}● вкл${N}"
   else echo -e "  Health    : ${D}○ выкл${N}"; fi
+  if [[ "$be" == wg && -f "$WARP_CONF" ]]; then
+    o=$(warp_obfs_line)
+    if [[ -n "$o" ]]; then echo -e "  Обфускация: ${W}AmneziaWG${N} ${D}$o${N}"
+    else echo -e "  Обфускация: ${D}нет — чистый WireGuard${N}"; fi
+    if [[ -f "$WARP_AUTOPILOT" ]]; then
+      cc=$(cat "$WARP_SCOUT_COUNTRY" 2>/dev/null || true)
+      echo -e "  Автопилот : ${G}● вкл${N} ${D}${cc:+страна $cc}${cc:-любая страна}${N}"
+    else echo -e "  Автопилот : ${D}○ выкл${N}"; fi
+  fi
 }
 
 warp_remove() {
@@ -6752,11 +7260,13 @@ do_warp_menu() {
       echo -e "  ${C}7)${N} Импорт wgcf-profile.conf"
       echo -e "  ${C}8)${N} Поиск рабочего endpoint (warpscout)"
       echo -e "  ${C}9)${N} Обновить warpscout ${D}— сканер endpoint${N}"
+      echo -e "  ${C}o)${N} Подобрать обфускацию ${D}— WARP режут: первый пакет, затем перебор${N}"
+      echo -e "  ${C}a)${N} Автопилот вкл/выкл ${D}— WARP молчит: другой узел сам${N}"
     fi
     echo -e "  ${C}b)${N} Сменить бэкенд (wg ↔ usque)"
     echo -e "  ${R}d)${N} Удалить WARP"
     echo -e "  ${W}0)${N} ← Назад"
-    read_choice c "${C}  Выбор: ${N}" 0 9 0 "b|d"
+    read_choice c "${C}  Выбор: ${N}" 0 9 0 "b|d|o|a"
     case "$c" in
       1) if [[ "$be" == wg ]]; then warp_wg_install || true; else warp_usque_install || true; fi ;;
       2) warp_up || true ;;
@@ -6767,6 +7277,8 @@ do_warp_menu() {
       7) [[ "$be" == wg ]] && { warp_import || true; } ;;
       8) [[ "$be" == wg ]] && { warp_find_endpoint || true; } ;;
       9) [[ "$be" == wg ]] && { warpscout_update || true; } ;;
+      o) [[ "$be" == wg ]] && { warp_obfs_find auto || true; } ;;
+      a) [[ "$be" == wg ]] && { if [[ -f "$WARP_AUTOPILOT" ]]; then warp_autopilot off; else warp_autopilot on || true; fi; } ;;
       b) warp_switch_backend || true ;;
       d) warp_remove || true ;;
       0) return 0 ;;
@@ -6777,8 +7289,10 @@ do_warp_menu() {
 
 # ═════ dns ═════
 # Шифрованный DNS: dnscrypt-proxy на 127.0.2.1:53 (systemd-сокет пакета
-# Debian/Ubuntu), DNS-запросы клиентов перехватываются DNAT'ом с ${AWG_IF} и уходят
-# наружу по DoH. DNS в конфигах клиентов не меняется — перехват прозрачный.
+# Debian/Ubuntu), DNS-запросы клиентов перехватываются DNAT'ом с ${AWG_IF} и wgobf0
+# (WG + обфускатор) и уходят наружу по DoH. DNS в конфигах клиентов не
+# меняется — перехват прозрачный. Правила на wgobf0 ставятся и без него:
+# iptables не требует интерфейса, обфускатор поднимут — перехват уже на месте.
 #
 # DoT (853) режется в mangle PREROUTING, а не в FORWARD: PostUp сервера
 # вставляет «FORWARD -i ${AWG_IF} -j ACCEPT» первым правилом при каждом подъёме
@@ -6812,6 +7326,9 @@ DNS_POPULAR=(
 dns_installed() { command -v dnscrypt-proxy &>/dev/null && [[ -f "$DNS_PROXY_STATE" ]]; }
 dns_running()   { unit_active "$DNS_UNIT" || unit_active "$DNS_SOCKET"; }
 
+# Интерфейсы клиентов, чей DNS перехватывается
+dns_ifaces() { echo "$AWG_IF" "$WGOBF_IF"; }
+
 dns_resolves() {
   command -v dig &>/dev/null || return 0
   timeout 4 dig "@$DNS_PROXY_ADDR" -p "$DNS_PROXY_PORT" cloudflare.com +short +tries=1 +time=2 2>/dev/null \
@@ -6827,13 +7344,15 @@ dns_state_line() {
 # ── Правила ───────────────────────────────────────────────
 # Работают и в служебных скриптах (emit_script).
 dns_rules_up() {
-  local p to="$DNS_PROXY_ADDR:$DNS_PROXY_PORT"
-  # DNAT в 127.0.0.0/8 ядро пропускает только с route_localnet
+  local p i to="$DNS_PROXY_ADDR:$DNS_PROXY_PORT"
+  # DNAT в 127.0.0.0/8 ядро пропускает только с route_localnet (all — для всех интерфейсов)
   sysctl -qw net.ipv4.conf.all.route_localnet=1 2>/dev/null || true
-  for p in udp tcp; do
-    ipt_add -t nat PREROUTING -i "$AWG_IF" -p "$p" --dport 53 -j DNAT --to-destination "$to" -m comment --comment "$DNS_TAG"
-    ipt_ins INPUT -i "$AWG_IF" -d "$DNS_PROXY_ADDR" -p "$p" --dport "$DNS_PROXY_PORT" -j ACCEPT -m comment --comment "$DNS_TAG"
-    ipt_add -t mangle PREROUTING -i "$AWG_IF" -p "$p" --dport 853 -j DROP -m comment --comment "$DNS_TAG"
+  for i in $(dns_ifaces); do
+    for p in udp tcp; do
+      ipt_add -t nat PREROUTING -i "$i" -p "$p" --dport 53 -j DNAT --to-destination "$to" -m comment --comment "$DNS_TAG"
+      ipt_ins INPUT -i "$i" -d "$DNS_PROXY_ADDR" -p "$p" --dport "$DNS_PROXY_PORT" -j ACCEPT -m comment --comment "$DNS_TAG"
+      ipt_add -t mangle PREROUTING -i "$i" -p "$p" --dport 853 -j DROP -m comment --comment "$DNS_TAG"
+    done
   done
 }
 
@@ -6854,9 +7373,25 @@ dns_rules_down() {
   fi
 }
 
+# Перехват на месте на всех интерфейсах клиентов (после обновления со старой
+# версии правил wgobf0 нет — сторож их доставит)
 dns_rules_ok() {
-  iptables -t nat -C PREROUTING -i "$AWG_IF" -p udp --dport 53 -j DNAT \
-    --to-destination "$DNS_PROXY_ADDR:$DNS_PROXY_PORT" -m comment --comment "$DNS_TAG" 2>/dev/null
+  local i
+  for i in $(dns_ifaces); do
+    iptables -t nat -C PREROUTING -i "$i" -p udp --dport 53 -j DNAT \
+      --to-destination "$DNS_PROXY_ADDR:$DNS_PROXY_PORT" -m comment --comment "$DNS_TAG" 2>/dev/null || return 1
+  done
+}
+
+# UFW: вход к dnscrypt-proxy с интерфейсов клиентов (ufw allow не дублирует)
+dns_ufw_allow() {
+  local i p
+  ufw_active || return 0
+  for i in $(dns_ifaces); do
+    for p in udp tcp; do
+      ufw allow in on "$i" to "$DNS_PROXY_ADDR" port "$DNS_PROXY_PORT" proto "$p" comment "$DNS_TAG" &>/dev/null || true
+    done
+  done
 }
 
 # Точка входа awg-dns-persist.service: ждёт ${AWG_IF} и ставит правила.
@@ -6887,14 +7422,14 @@ dns_health_run() {
 }
 
 _dns_emit_helpers() {
-  local common=(AWG_IF DNS_TAG DNS_PROXY_ADDR DNS_PROXY_PORT ipt_add ipt_ins dns_rules_up dns_rules_ok)
+  local common=(AWG_IF WGOBF_IF DNS_TAG DNS_PROXY_ADDR DNS_PROXY_PORT ipt_add ipt_ins dns_ifaces dns_rules_up dns_rules_ok)
   emit_script "$DNS_PERSIST_SCRIPT" 'dns_persist_run' "${common[@]}" dns_persist_run || return 1
   emit_script "$DNS_HEALTH_SCRIPT" 'dns_health_run' "${common[@]}" DNS_HEALTH_LOG dns_health_run || return 1
   write_unit awg-dns-persist.service <<EOF
 [Unit]
 Description=AWG Toolza — перехват DNS клиентов в dnscrypt-proxy
 After=network-online.target ${awg_quick}@${AWG_IF}.service $DNS_UNIT
-Wants=network-online.targetOA
+Wants=network-online.target
 
 [Service]
 Type=oneshot
@@ -7006,15 +7541,12 @@ dns_install() {  # [force] — включить поверх стороннег�
   fi
   dns_rules_down
   dns_rules_up
-  if ufw_active; then
-    ufw allow in on "$AWG_IF" to "$DNS_PROXY_ADDR" port "$DNS_PROXY_PORT" proto udp comment "$DNS_TAG" &>/dev/null || true
-    ufw allow in on "$AWG_IF" to "$DNS_PROXY_ADDR" port "$DNS_PROXY_PORT" proto tcp comment "$DNS_TAG" &>/dev/null || true
-  fi
+  dns_ufw_allow
   echo "net.ipv4.conf.all.route_localnet=1" | write_file "$DNS_SYSCTL" 644
   _dns_emit_helpers || return 1
   printf 'enabled=true\naddr=%s\nport=%s\ninstalled_at=%s\n' "$DNS_PROXY_ADDR" "$DNS_PROXY_PORT" "$(date +%s)" \
     | write_file "$DNS_PROXY_STATE" 644
-  ok "Шифрованный DNS включён: запросы клиентов идут по DoH, DoT (853) закрыт"
+  ok "Шифрованный DNS включён: запросы клиентов (AWG и WG + обфускатор) идут по DoH, DoT (853) закрыт"
   info "Проверка с клиента: https://1.1.1.1/help → «Using DNS over HTTPS: Yes»"
   log_info "dnscrypt-proxy включён"
 }
@@ -7035,7 +7567,7 @@ dns_status() {
   if ! dns_running; then echo -e "  Статус    : ${D}○ служба остановлена${N}"
   elif dns_resolves; then echo -e "  Статус    : ${G}● работает${N} ${D}($DNS_PROXY_ADDR:$DNS_PROXY_PORT)${N}"
   else echo -e "  Статус    : ${Y}▲ служба запущена, но не резолвит${N}"; fi
-  if dns_rules_ok; then echo -e "  Перехват  : ${G}● DNS клиентов идёт через DoH, DoT закрыт${N}"
+  if dns_rules_ok; then echo -e "  Перехват  : ${G}● DNS клиентов AWG и WG + обфускатора — через DoH, DoT закрыт${N}"
   elif dns_installed; then echo -e "  Перехват  : ${R}▲ правил нет — Перезапустить (2)${N}"
   else echo -e "  Перехват  : ${D}○ выключен${N}"; fi
   unit_active awg-dns-healthcheck.timer && echo -e "  Health    : ${G}● раз в 2 минуты${N}"
@@ -7107,14 +7639,16 @@ dns_remove() {
 }
 
 dns_uninstall() {  # [purge] — удалить и пакет
-  local purge="${1:-}"
+  local purge="${1:-}" i
   remove_unit awg-dns-healthcheck.timer awg-dns-healthcheck.service awg-dns-persist.service
   rm -f "$DNS_HEALTH_SCRIPT" "$DNS_PERSIST_SCRIPT" "$DNS_SYSCTL"
   dns_rules_down
   if command -v ufw &>/dev/null; then
     ufw_delete_matching "$DNS_TAG"
-    ufw delete allow in on "$AWG_IF" to "$DNS_PROXY_ADDR" port "$DNS_PROXY_PORT" proto udp &>/dev/null || true
-    ufw delete allow in on "$AWG_IF" to "$DNS_PROXY_ADDR" port "$DNS_PROXY_PORT" proto tcp &>/dev/null || true
+    for i in $(dns_ifaces); do
+      ufw delete allow in on "$i" to "$DNS_PROXY_ADDR" port "$DNS_PROXY_PORT" proto udp &>/dev/null || true
+      ufw delete allow in on "$i" to "$DNS_PROXY_ADDR" port "$DNS_PROXY_PORT" proto tcp &>/dev/null || true
+    done
   fi
   sysctl -qw net.ipv4.conf.all.route_localnet=0 2>/dev/null || true
   systemctl disable --now "$DNS_UNIT" "$DNS_SOCKET" &>/dev/null || true
@@ -7681,6 +8215,7 @@ xray_del_tag() {  # тег
   n=$(_xray_peers_untag "$1")
   _xray_prepare
   ok "Выход $1 удалён"
+  [[ "$1" == sub_* ]] && xray_sub_on && info "Это сервер подписки — при её обновлении он вернётся"
   (( ${n:-0} )) && info "Его клиенты ($n) — теперь на выходе по умолчанию"
   xray_is_up && xray_restart
   return 0
@@ -7776,18 +8311,87 @@ xray_balancer() {  # стратегия
   return 0
 }
 
+# Observatory (leastPing|leastLoad): URL / интервал / параллельная проверка выходов.
+xray_obs_on() {
+  local b
+  b=$(py xray-balancer-get "$XRAY_CONF" 2>/dev/null) || return 1
+  [[ "$b" == leastPing || "$b" == leastLoad ]]
+}
+
+xray_observatory() {  # url|interval|concurrency значение
+  local field="${1:-}" value="${2:-}"
+  [[ "$field" =~ ^(url|interval|concurrency)$ && -n "$value" ]] \
+    || { err "observatory: url URL | interval 10s|15s|30s|1m|2m | concurrency on|off"; return 1; }
+  xray_installed || { err "Xray не установлен"; return 1; }
+  py xray-observatory-set "$XRAY_CONF" "$field" "$value" >/dev/null || return 1
+  case "$field" in
+    url) ok "URL проверки: $value" ;;
+    interval) ok "Интервал проверки: $value" ;;
+    concurrency) ok "Параллельная проверка: $value" ;;
+  esac
+  xray_is_up && xray_restart
+  return 0
+}
+
+xray_observatory_menu() {
+  local c url interval conc=0 urls ivals line
+  xray_obs_on || { warn "Проверка выходов — только при leastPing или leastLoad"; return 0; }
+  line=$(py xray-observatory-get "$XRAY_CONF" shell 2>/dev/null) || return 1
+  IFS=$'\t' read -r url interval conc <<< "$line"
+  echo -e "  URL проверки: ${W}${url:-?}${N}"
+  echo -e "  Интервал    : ${W}${interval:-?}${N}"
+  echo -e "  Параллельно : ${W}$( (( conc )) && echo вкл || echo выкл)${N}"
+  echo -e "  ${C}1)${N} URL проверки ${D}— Google / Gstatic / Cloudflare / свой${N}"
+  echo -e "  ${C}2)${N} Интервал ${D}— 10s / 15s / 30s / 1m / 2m${N}"
+  echo -e "  ${C}3)${N} Параллельная проверка выходов ${D}— переключить${N}"
+  read_choice c "${C}  Выбор [1-3] (0 — назад): ${N}" 0 3 0
+  case "$c" in
+    1)
+      urls=("https://www.google.com/generate_204" "https://www.gstatic.com/generate_204"
+            "http://cp.cloudflare.com/generate_204")
+      echo -e "  ${C}1)${N} Google ${D}— ${urls[0]}${N}"
+      echo -e "  ${C}2)${N} Gstatic ${D}— ${urls[1]}${N}"
+      echo -e "  ${C}3)${N} Cloudflare ${D}— ${urls[2]}${N}"
+      echo -e "  ${C}4)${N} Свой URL"
+      read_choice c "${C}  URL [1-4] (0 — отмена): ${N}" 0 4 0
+      (( c )) || return 0
+      if (( c == 4 )); then
+        read_line url "${C}  http(s)://… : ${N}"
+        [[ -n "$url" ]] || return 0
+      else
+        url="${urls[$((c - 1))]}"
+      fi
+      xray_observatory url "$url" || true ;;
+    2)
+      ivals=(10s 15s 30s 1m 2m)
+      echo -e "  ${C}1)${N} 10s  ${C}2)${N} 15s  ${C}3)${N} 30s  ${C}4)${N} 1m  ${C}5)${N} 2m"
+      read_choice c "${C}  Интервал [1-5] (0 — отмена): ${N}" 0 5 0
+      (( c )) || return 0
+      xray_observatory interval "${ivals[$((c - 1))]}" || true ;;
+    3)
+      if (( conc )); then xray_observatory concurrency off || true
+      else xray_observatory concurrency on || true; fi ;;
+  esac
+}
+
 xray_balancer_menu() {
-  local c s=(random roundRobin leastPing leastLoad off) n
+  local c s=(random roundRobin leastPing leastLoad off) n bal max=5
   n=$(xray_tags | grep -c . || true)
   (( n >= 2 )) || { warn "Для балансировки нужно минимум 2 выхода"; return 0; }
-  echo -e "  Сейчас: ${W}$(py xray-balancer-get "$XRAY_CONF")${N}"
+  bal=$(py xray-balancer-get "$XRAY_CONF")
+  echo -e "  Сейчас: ${W}$bal${N}"
   echo -e "  ${C}1)${N} random ${D}— случайный выход${N}"
   echo -e "  ${C}2)${N} roundRobin ${D}— по очереди${N}"
   echo -e "  ${C}3)${N} leastPing ${D}— самый быстрый${N}"
   echo -e "  ${C}4)${N} leastLoad ${D}— наименее загружен${N}"
   echo -e "  ${C}5)${N} Выключить ${D}— первый выход${N}"
-  read_choice c "${C}  Выбор [1-5] (0 — отмена): ${N}" 0 5 0
+  if [[ "$bal" == leastPing || "$bal" == leastLoad ]]; then
+    echo -e "  ${C}6)${N} Проверка выходов ${D}— URL / интервал / параллельно${N}"
+    max=6
+  fi
+  read_choice c "${C}  Выбор [1-$max] (0 — отмена): ${N}" 0 "$max" 0
   (( c )) || return 0
+  if (( c == 6 )); then xray_observatory_menu; return; fi
   xray_balancer "${s[$((c - 1))]}"
 }
 
@@ -7877,6 +8481,308 @@ xray_ru_set() {
   return 0
 }
 
+# ── Подписка ──────────────────────────────────────────────
+# Адрес подписки — секрет (в нём ключ доступа к серверам провайдера): лежит в
+# sub.conf (600), в аргументы команд и журналы не попадает — curl получает
+# его конфигом через stdin, на экранах только сайт. Серверы подписки — выходы
+# с тегами sub_…: обновление заменяет только их, свои выходы (ссылкой) не
+# трогает. Каждый сервер проверяется на самом Xray; конфиг, который Xray не
+# принял, и подписка, через новые серверы которой не пошёл трафик, —
+# откатываются к прежним выходам. Таймер раз в час смотрит срок и идёт через
+# замок API — не мешает правкам из бота и панели.
+XSUB_WHY=""
+_xsub_get() { sed -n "s/^$1=//p" "$XRAY_SUB_CONF" 2>/dev/null | tail -1; }
+# Число из sub.conf (файл мог прийти из чужого бэкапа — в арифметику только цифры)
+_xsub_num() { local v; v=$(_xsub_get "$1"); [[ "$v" =~ ^[0-9]{1,20}$ ]] && echo "$v" || echo 0; }
+
+_xsub_set() {  # КЛЮЧ=ЗНАЧЕНИЕ...
+  local kv keys=()
+  mkdir -p "$XRAY_DIR"
+  for kv in "$@"; do keys+=("${kv%%=*}"); done
+  { grep -vE "^($(IFS='|'; echo "${keys[*]}"))=" "$XRAY_SUB_CONF" 2>/dev/null
+    for kv in "$@"; do printf '%s\n' "${kv//[$'\n\r']/ }"; done; } | write_file "$XRAY_SUB_CONF" 600
+}
+
+_xsub_fail() { XSUB_WHY="$1"; err "$1"; return 1; }
+
+xray_sub_on() { [[ -n "$(_xsub_get URL)" ]]; }
+
+# Сайт подписки для показа — адрес целиком секрет
+xray_sub_site() {  # [адрес]
+  local a="${1:-$(_xsub_get URL)}"
+  a="${a#*://}"; a="${a%%[/?#]*}"; echo "${a##*@}"
+}
+
+# Адрес: https (http — только с подтверждением insecure: его могут подменить
+# по дороге), без пробелов, кавычек и обратной косой — он уходит в конфиг curl
+_xsub_url_ok() {  # адрес 0|1
+  local u="$1" site
+  if (( ${#u} > 2048 )) || [[ -z "$u" || "$u" == *[[:space:]]* || "$u" == *[[:cntrl:]]* || "$u" == *'"'* || "$u" == *'\'* ]]; then
+    _xsub_fail "Адрес подписки: без пробелов и кавычек, не длиннее 2048 знаков"; return 1
+  fi
+  case "$u" in
+    https://*) ;;
+    http://*) [[ "$2" == 1 ]] || { _xsub_fail "Подписка по http: её могут подменить по дороге — нужен https или подтверждение"; return 3; } ;;
+    *) _xsub_fail "Адрес подписки начинается с https://"; return 1 ;;
+  esac
+  site=$(xray_sub_site "$u")
+  [[ -n "${site%%:*}" && "$site" != :* ]] || { _xsub_fail "В адресе подписки нет сайта"; return 1; }
+}
+
+# Скачать подписку в каталог: body и headers. Ответ больше XRAY_SUB_MAX — отказ.
+_xsub_fetch() {  # адрес 0|1 каталог
+  local url="$1" dir="$3" proto='=https' rc size why
+  [[ "$2" == 1 ]] && proto='=https,http'
+  printf 'url = "%s"\n' "$url" \
+    | curl -K - -sS -f -L --max-redirs 3 --proto "$proto" --proto-redir "$proto" --connect-timeout 15 \
+        --max-time 60 -A "$XRAY_SUB_UA" -D "$dir/headers" -o - 2>"$dir/err" \
+    | head -c $((XRAY_SUB_MAX + 1)) > "$dir/body"
+  rc=${PIPESTATUS[1]}
+  size=$(stat -c %s "$dir/body" 2>/dev/null || echo 0)
+  (( size > XRAY_SUB_MAX )) && { _xsub_fail "Подписка больше 2 МБ — это не список серверов"; return 1; }
+  (( rc == 0 )) && return 0
+  why=$(tail -1 "$dir/err" 2>/dev/null | sed 's/^curl: ([0-9]*) //')
+  why="${why//"$url"/$(xray_sub_site "$url")}"
+  case "$rc" in
+    1) why="перенаправление на другой протокол — запрещено" ;;
+    6) why="сайт подписки не найден (DNS)" ;;
+    7) why="сайт подписки недоступен" ;;
+    22) why="сервер подписки ответил ошибкой ${why##*error: }" ;;
+    28) why="сервер подписки не ответил за 60 с" ;;
+    47) why="слишком много перенаправлений" ;;
+  esac
+  _xsub_fail "Подписка не скачалась: ${why:-curl $rc}"
+}
+
+_xsub_count() { python3 -I -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["items"]))' "$1"; }
+
+# Серверы подписки, которых этот Xray не принимает, — убрать (печатает их имена).
+# Сначала все разом; не принят конфиг — по одному.
+_xsub_probe() {  # parsed.json
+  local probe n i bad=()
+  probe=$(mktemp --suffix=.json /tmp/awg2.XXXXXX) || return 1
+  if py xray-sub-probe "$1" "$probe" && xray_test "$probe" >/dev/null; then rm -f "$probe"; return 0; fi
+  n=$(_xsub_count "$1") || { rm -f "$probe"; return 1; }
+  for ((i = 0; i < n; i++)); do
+    { py xray-sub-probe "$1" "$probe" "$i" && xray_test "$probe" >/dev/null; } || bad+=("$i")
+  done
+  rm -f "$probe"
+  (( ${#bad[@]} )) && py xray-sub-drop "$1" "${bad[@]}"
+  return 0
+}
+
+_xsub_rollback() {  # каталог копий
+  local f
+  cp -a "$1/config.json" "$XRAY_CONF"
+  if [[ -f "$1/sub.list" ]]; then cp -a "$1/sub.list" "$XRAY_SUB_LIST"; else rm -f "$XRAY_SUB_LIST"; fi
+  for f in "$XRAY_PEERS" "$XRAY_PEERS.wgobf"; do [[ -f "$1/${f##*/}" ]] && cp -a "$1/${f##*/}" "$f"; done
+  return 0
+}
+
+# Туннель Xray включён (работает или должен работать)
+_xray_enabled() { [[ -f "$XRAY_STATE" ]] || xray_is_up; }
+
+# Скачать, разобрать, проверить и применить подписку; записать её сведения.
+# Работающий туннель перезапускается, только если серверы поменялись.
+_xray_sub_sync() {  # адрес 0|1
+  local d res changed gone=() n bad moved="" why meta=() f
+  XSUB_WHY=""
+  mktmp d -d || return 1
+  _xsub_fetch "$1" "$2" "$d" || return 1
+  if ! py xray-sub-parse "$d/body" "$d/parsed.json" 2>"$d/perr"; then
+    _xsub_fail "Подписка: $(tail -1 "$d/perr")"; return 1
+  fi
+  bad=$(_xsub_probe "$d/parsed.json") || { _xsub_fail "Серверы подписки не проверены"; return 1; }
+  [[ -n "$bad" ]] && warn "Этот Xray не принимает серверы: $(paste -sd, <<< "$bad" | sed 's/,/, /g')"
+  n=$(_xsub_count "$d/parsed.json") || n=0
+  (( n > 0 )) || { _xsub_fail "Ни один сервер подписки не принят этим Xray — обнови Xray (Установить / обновить)"; return 1; }
+  mkdir -p "$d/bak" && cp -a "$XRAY_CONF" "$d/bak/config.json" || return 1
+  for f in "$XRAY_SUB_LIST" "$XRAY_PEERS" "$XRAY_PEERS.wgobf"; do [[ -f "$f" ]] && cp -a "$f" "$d/bak/"; done
+  if ! res=$(py xray-sub-apply "$XRAY_CONF" "$d/parsed.json" "$XRAY_SUB_LIST"); then
+    _xsub_rollback "$d/bak"; _xsub_fail "Конфиг Xray не записан"; return 1
+  fi
+  changed=$(python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); print(int(d["changed"])); print("\n".join(d["gone"]))' "$res")
+  mapfile -t gone < <(tail -n +2 <<< "$changed" | grep .)
+  changed=$(head -1 <<< "$changed")
+  (( ${#gone[@]} )) && moved=$(_xray_peers_untag "${gone[@]}")
+  if ! _xray_prepare || ! why=$(xray_test); then
+    _xsub_rollback "$d/bak"
+    _xsub_fail "Xray не принял конфиг с подпиской — оставлены прежние выходы${why:+: $(head -1 <<< "$why")}"; return 1
+  fi
+  if (( changed )) && _xray_enabled; then
+    info "Серверы подписки поменялись — перезапускаю туннель"
+    if ! xray_restart; then
+      _xsub_rollback "$d/bak"; _xray_prepare || true
+      warn "Туннель с новыми серверами не поднялся — возвращаю прежние"
+      xray_up || true
+      _xsub_fail "Туннель с серверами подписки не поднялся (через них не идёт трафик) — оставлены прежние"; return 1
+    fi
+  fi
+  mapfile -t meta < <(py xray-sub-meta "$d/headers")
+  _xsub_set "${meta[@]}" "COUNT=$n" "SKIPPED=$(python3 -I -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("skipped", 0)))' "$d/parsed.json")" \
+    "UPDATED=$(date +%s)" "CHECKED=$(date +%s)" "ERROR="
+  ok "Подписка: серверов $n$( (( changed )) || echo ", без изменений")"
+  (( ${moved:-0} )) && info "Клиенты ушедших серверов ($moved) — на выходе по умолчанию"
+  return 0
+}
+
+# Задать подписку (сменить адрес): сразу скачивается и применяется; не вышло —
+# прежняя подписка остаётся как была.
+xray_sub_set() {  # адрес [insecure]
+  local url="$1" ins=0 rc=0
+  [[ "${2:-}" == insecure ]] && ins=1
+  xray_installed || { err "Сначала установи Xray"; return 1; }
+  _xsub_url_ok "$url" "$ins" || return $?
+  (( ins )) && warn "Подписка по http: её могут подменить по дороге"
+  _xray_sub_sync "$url" "$ins" || return 1
+  _xsub_set "URL=$url" "INSECURE=$ins"
+  _xray_sub_timer on
+  touch "$XRAY_DIR/.sub-heal" 2>/dev/null || true
+  log_info "xray: подписка $(xray_sub_site "$url")"
+  info "Обновляется сама раз в $(xray_sub_every) ч"
+  return "$rc"
+}
+
+xray_sub_every() {
+  local h; h=$(_xsub_num INTERVAL)
+  (( h >= 1 && h <= 24 )) && echo "$h" || echo "$XRAY_SUB_EVERY"
+}
+
+# Срок: прошёл интервал с удачного обновления; не чаще раза в час (и после неудачи)
+_xsub_due() {
+  local now; now=$(date +%s)
+  (( now - $(_xsub_num CHECKED) >= 3300 )) || return 1
+  (( now - $(_xsub_num UPDATED) >= $(xray_sub_every) * 3600 - 300 ))
+}
+
+xray_sub_update() {  # [auto] — auto: только если подошёл срок (таймер)
+  local url ins
+  xray_installed || { err "Xray не установлен"; return 1; }
+  if ! xray_sub_on; then [[ "${1:-}" == auto ]] && return 0; err "Подписка не задана"; return 1; fi
+  if [[ "${1:-}" == auto ]]; then
+    touch "$XRAY_DIR/.sub-heal" 2>/dev/null || true
+    _xsub_due || return 0
+  fi
+  url=$(_xsub_get URL); ins=0; [[ "$(_xsub_get INSECURE)" == 1 ]] && ins=1
+  if _xsub_url_ok "$url" "$ins" && _xray_sub_sync "$url" "$ins"; then return 0; fi
+  _xsub_set "CHECKED=$(date +%s)" "ERROR=${XSUB_WHY:-не обновилась}"
+  log_info "xray: подписка не обновилась — ${XSUB_WHY:-?}"
+  return 1
+}
+
+# Убрать подписку и её серверы. Если туннель держится только на них — отказ.
+xray_sub_off() {
+  local res changed gone=() subs=() moved=""
+  xray_installed || { err "Xray не установлен"; return 1; }
+  xray_sub_on || [[ -s "$XRAY_SUB_LIST" ]] || { info "Подписки нет"; return 0; }
+  if ! xray_tags | grep -qv '^sub_' && _xray_enabled; then
+    err "Туннель Xray работает только на серверах подписки — сначала выключи его или добавь свой выход ссылкой"
+    return 1
+  fi
+  res=$(py xray-sub-apply "$XRAY_CONF" - "$XRAY_SUB_LIST") || { err "Конфиг Xray не записан"; return 1; }
+  changed=$(python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); print(int(d["changed"])); print("\n".join(d["gone"]))' "$res")
+  mapfile -t gone < <(tail -n +2 <<< "$changed" | grep .)
+  changed=$(head -1 <<< "$changed")
+  # Клиенты на любом сервере подписки (и уже удалённом руками) — на выход по умолчанию
+  mapfile -t subs < <(cat "$XRAY_PEERS" "$XRAY_PEERS.wgobf" 2>/dev/null | awk -F'|' '$2 ~ /^sub_/ {print $2}' | sort -u)
+  (( ${#subs[@]} )) && moved=$(_xray_peers_untag "${subs[@]}")
+  _xray_prepare || true
+  rm -f "$XRAY_SUB_CONF" "$XRAY_SUB_LIST" "$XRAY_DIR/.sub-heal"
+  _xray_sub_timer off
+  log_info "xray: подписка убрана"
+  ok "Подписка убрана${gone[*]:+, её серверов: ${#gone[@]}}"
+  (( ${moved:-0} )) && info "Клиенты её серверов ($moved) — на выходе по умолчанию"
+  if (( changed )) && _xray_enabled; then info "Перезапускаю туннель"; xray_restart || true; fi
+  return 0
+}
+
+_xray_sub_timer() {  # on|off
+  if [[ "$1" == off ]]; then remove_unit "$XRAY_SUB_TIMER" "${XRAY_SUB_TIMER%.timer}.service"; return 0; fi
+  write_unit "${XRAY_SUB_TIMER%.timer}.service" <<EOF
+[Unit]
+Description=AWG Toolza — подписка Xray: обновить, если подошёл срок
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=API_LOCK_WAIT=900
+TimeoutStartSec=1200
+ExecStart=$SCRIPT_PATH api xray sub update auto
+EOF
+  write_unit "$XRAY_SUB_TIMER" <<'EOF'
+[Unit]
+Description=AWG Toolza — подписка Xray: проверка раз в час
+
+[Timer]
+OnBootSec=300
+OnUnitActiveSec=3600
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target
+EOF
+  systemctl enable --now "$XRAY_SUB_TIMER" &>/dev/null || warn "Таймер подписки не включился"
+}
+
+# Сторож: таймера нет (восстановили бэкап, Xray переустановлен) — поставить;
+# молчит больше трёх часов — перезапустить
+xray_sub_watchdog() {
+  local f="$XRAY_DIR/.sub-heal" age
+  xray_sub_on && xray_installed || return 0
+  if ! unit_enabled "$XRAY_SUB_TIMER"; then _xray_sub_timer on; touch "$f" 2>/dev/null; return 0; fi
+  [[ -f "$f" ]] || { touch "$f" 2>/dev/null; return 0; }
+  age=$(( $(date +%s) - $(stat -c %Y "$f" 2>/dev/null || echo 0) ))
+  (( age < 10800 )) && return 0
+  touch "$f"
+  timer_heal "$XRAY_SUB_TIMER"
+}
+
+xray_sub_status() {
+  local upd err tot exp
+  if ! xray_sub_on; then echo -e "  Подписка  : ${D}○ не задана${N}"; return 0; fi
+  upd=$(_xsub_num UPDATED); err=$(_xsub_get ERROR)
+  echo -e "  Подписка  : ${W}$(xray_sub_site)${N}$([[ -n "$(_xsub_get TITLE)" ]] && echo " ${D}($(_xsub_get TITLE))${N}") — серверов $(_xsub_num COUNT)"
+  (( upd )) && echo -e "  ${D}  обновлена $(date -d "@$upd" '+%d.%m %H:%M'), раз в $(xray_sub_every) ч${N}"
+  tot=$(_xsub_num TOTAL); exp=$(_xsub_num EXPIRE)
+  (( tot )) && echo -e "  ${D}  трафик $(fmt_bytes $(( $(_xsub_num UP) + $(_xsub_num DOWN) ))) из $(fmt_bytes "$tot")${N}"
+  (( exp )) && echo -e "  ${D}  действует до $(date -d "@$exp" '+%d.%m.%Y')${N}"
+  [[ -n "$err" ]] && echo -e "  ${Y}  ▲ $err${N}"
+  return 0
+}
+
+do_xray_sub_menu() {
+  local c url
+  xray_installed || { err "Сначала установи Xray"; return 1; }
+  echo ""
+  hdr "Подписка Xray"
+  echo -e "  ${D}Адрес подписки провайдера (3x-ui, Marzban, Remnawave…): её серверы становятся выходами"
+  echo -e "  Xray и обновляются сами. Свои выходы (ссылкой) не трогаются.${N}"
+  echo ""
+  xray_sub_status
+  echo ""
+  echo -e "  ${C}1)${N} $(xray_sub_on && echo "Сменить адрес" || echo "Задать адрес")"
+  xray_sub_on && echo -e "  ${C}2)${N} Обновить сейчас"
+  xray_sub_on && echo -e "  ${C}3)${N} Убрать подписку ${D}(и её серверы)${N}"
+  echo -e "  ${W}0)${N} ← Назад"
+  read_choice c "${C}  Выбор: ${N}" 0 "$(xray_sub_on && echo 3 || echo 1)" 0
+  case "$c" in
+    1) read_line url "${C}  Адрес подписки (https://…): ${N}"
+       url="${url//[[:space:]]/}"
+       [[ -n "$url" ]] || return 0
+       if [[ "$url" == http://* ]]; then
+         warn "Адрес по http: подписку могут подменить по дороге"
+         ask_yes "  Всё равно использовать? [y/N]: " n || return 0
+         xray_sub_set "$url" insecure
+       else
+         xray_sub_set "$url"
+       fi ;;
+    2) xray_sub_update ;;
+    3) read_confirm "${R}  Убрать подписку и её серверы? (введи yes): ${N}" || return 0
+       xray_sub_off ;;
+  esac
+}
+
 # ── Маршрутизация (awg-xray-routing.service) ──────────────
 xray_routing_run() {
   local i nat=""
@@ -7934,6 +8840,7 @@ EOF
 Description=AWG Toolza — xray0 через tun2socks
 After=$XRAY_UNIT
 PartOf=$XRAY_UNIT
+ConditionPathExists=$XRAY_STATE
 
 [Service]
 ExecStart=$T2S_BIN --device tun://$XRAY_IF --proxy socks5://$XRAY_SOCKS --loglevel warn
@@ -7946,11 +8853,15 @@ EOF
   else
     remove_unit "$XRAY_TUN_UNIT"
   fi
+  # Условие — то же, что у Xray: без него при выключенном Xray (юниты включены,
+  # состояния нет — например, после восстановления бэкапа) загрузка ждала xray0
+  # ~20 с и юнит падал. PartOf пропущенного Xray этого не останавливает.
   write_unit "$XRAY_ROUTING_UNIT" <<EOF
 [Unit]
 Description=AWG Toolza — маршруты клиентов в Xray
 After=$after ${awg_quick}@${AWG_IF}.service
 PartOf=$XRAY_UNIT
+ConditionPathExists=$XRAY_STATE
 
 [Service]
 Type=oneshot
@@ -8042,7 +8953,8 @@ xray_remove() {
 
 xray_uninstall() {
   xray_down quiet
-  remove_unit "$XRAY_ROUTING_UNIT" "$XRAY_TUN_UNIT" "$XRAY_UNIT" awg-xray-rugeo.timer awg-xray-rugeo.service
+  remove_unit "$XRAY_ROUTING_UNIT" "$XRAY_TUN_UNIT" "$XRAY_UNIT" awg-xray-rugeo.timer awg-xray-rugeo.service \
+    "$XRAY_SUB_TIMER" "${XRAY_SUB_TIMER%.timer}.service"
   rm -rf "$XRAY_DIR" "$XRAY_BIN" "$XRAY_ROUTING_SCRIPT" \
     "$XRAY_ASSET_DIR"/geoip.dat "$XRAY_ASSET_DIR"/geosite.dat "$XRAY_ASSET_DIR"/geo{ip,site}_RU.dat
   ok "Xray удалён"
@@ -8050,7 +8962,7 @@ xray_uninstall() {
 
 # ── Статус и диагностика ──────────────────────────────────
 xray_status() {
-  local tags=() n total name tag fail
+  local tags=() n total name tag fail obs_line
   if ! xray_installed; then echo -e "  Xray      : ${D}○ не установлен${N}"; return 0; fi
   echo -e "  Версия    : $("$XRAY_BIN" version 2>/dev/null | head -1 | awk '{print $2}')"
   fail=$(xray_fail)
@@ -8069,11 +8981,16 @@ xray_status() {
   mapfile -t tags < <(xray_tags)
   echo -e "  Выходы    : ${W}${tags[*]:-нет}${N}"
   echo -e "  Балансир  : $(py xray-balancer-get "$XRAY_CONF" 2>/dev/null || echo off)"
+  if xray_obs_on; then
+    obs_line=$(py xray-observatory-get "$XRAY_CONF" line 2>/dev/null) || true
+    [[ -n "$obs_line" ]] && echo -e "  Проверка  : ${W}$obs_line${N}"
+  fi
   (( ${#tags[@]} )) && echo -e "  По умолч. : ${W}$(py xray-main-get "$XRAY_CONF" 2>/dev/null | sed 's/^balancer$/балансировщик/')${N}"
   xray_client_outs | while IFS='|' read -r name _ tag; do
     echo -e "  ${D}  $name → $tag$(xray_tags | grep -qxF "$tag" || echo " (выхода нет — по умолчанию)")${N}"
   done
   xray_ru_on && echo -e "  РФ-сайты  : ${G}напрямую${N}"
+  xray_sub_on && xray_sub_status
   return 0
 }
 
@@ -8135,6 +9052,7 @@ do_xray_menu() {
     echo ""
     echo -e "  ${C}1)${N} Установить / обновить"
     echo -e "  ${C}2)${N} Добавить выход (ссылка)"
+    echo -e "  ${C}s)${N} Подписка $(xray_sub_on && echo -e "${G}● $(xray_sub_site)${N}" || echo -e "${D}○ нет${N}")"
     echo -e "  ${C}3)${N} Удалить выход"
     echo -e "  ${C}4)${N} Балансировщик"
     echo -e "  ${C}m)${N} Выход по умолчанию"
@@ -8147,10 +9065,11 @@ do_xray_menu() {
     echo -e "  ${C}r)${N} РФ-сайты напрямую $(xray_ru_on && echo -e "${G}● вкл${N}" || echo -e "${D}○ выкл${N}")"
     echo -e "  ${R}d)${N} Удалить Xray"
     echo -e "  ${W}0)${N} ← Назад"
-    read_choice c "${C}  Выбор: ${N}" 0 9 0 "r|d|m|o"
+    read_choice c "${C}  Выбор: ${N}" 0 9 0 "r|d|m|o|s"
     case "$c" in
       1) xray_install || true ;;
       2) xray_add_outbound || true ;;
+      s) do_xray_sub_menu || true ;;
       3) xray_del_outbound || true ;;
       4) xray_balancer_menu || true ;;
       m) xray_main_menu || true ;;
@@ -8319,7 +9238,7 @@ do_tun2socks_menu() {
 # AWG exit-ноды: клиенты выходят в интернет через другие AWG/WG-серверы.
 # Каждая нода — клиентский конфиг awg-exit-<имя>.conf с «Table = off»
 # (без него awg-quick увёл бы в ноду весь сервер вместе с SSH), поднимается
-# своим awg-quick@awg-exit-<имя>.
+# своим ${awg_quick}@awg-exit-<имя>.
 #
 # Маршруты: общая таблица 202 (одна нода или ECMP между всеми), плюс
 # персональные таблицы 210-249 — клиенту можно назначить свою ноду.
@@ -9151,6 +10070,18 @@ do_exits_menu() {
 # лежат в /root/wgobf/<имя>/ и под маску *_awg[23].conf не попадают.
 #
 # state (KEY=VAL): PORT WG_PORT KEY MASKING ALLOW_CLEAN NET MTU DNS ENDPOINT SERVER_PUB
+#   DUMMY IDLE — max-dummy и idle-timeout основного профиля (пусто — 4 и 300)
+#   P_<профиль>=ПОРТ|КЛЮЧ|МАСКИРОВКА|OBFB|DUMMY|IDLE — дополнительные профили
+#   C_<клиент>=<профиль> — профиль комплекта клиента (нет — основной)
+#   DEFP — профиль новых клиентов (пусто — основной)
+#   IPV6=1, NET6 — IPv6 в туннеле: ULA /64, сервер ::1, клиент ::<номер в /24>
+#
+# Профиль обфускации — свой порт, ключ и маскировка; все профили ведут в тот
+# же wgobf0. Основной — ClusterM v1.6 (маскировка STUN или NONE, чистый WG),
+# служба awg-wgobf. Дополнительный — своя служба awg-wgobf-p-<профиль>:
+# STUN/NONE без obfuscate-bytes — тоже ClusterM, MEDIA или obfuscate-bytes —
+# форк из Phobos. Клиенту профиль задаёт только его комплект: сервер пускает
+# через любой профиль, смена профиля старый комплект не ломает.
 
 wgobf_installed() { [[ -f "$WGOBF_STATE" && -f "$WGOBF_WG_CONF" ]]; }
 wgobf_get() { sed -n "s/^$1=//p" "$WGOBF_STATE" 2>/dev/null | head -1; }
@@ -9161,22 +10092,127 @@ wgobf_set() {
     | write_file "$WGOBF_STATE" 600
 }
 
+wgobf_unset() {
+  [[ -f "$WGOBF_STATE" ]] || return 0
+  grep -q "^$1=" "$WGOBF_STATE" || return 0
+  { grep -v "^$1=" "$WGOBF_STATE" || true; } | write_file "$WGOBF_STATE" 600
+}
+
+# ── Профили обфускации ────────────────────────────────────
+WGOBF_PRESET_RE='^[A-Za-z0-9_]{1,16}$'
+
+# Дополнительные профили: только записи, прошедшие проверку (state мог прийти из бэкапа)
+wgobf_presets() {
+  local name
+  while IFS= read -r name; do
+    _wgobf_preset "$name" && echo "$name"
+  done < <(sed -n 's/^P_\([A-Za-z0-9_]\{1,16\}\)=.*/\1/p' "$WGOBF_STATE" 2>/dev/null | awk '!seen[$0]++')
+  return 0
+}
+
+# Профиль → PP_PORT PP_KEY PP_MASK PP_OBFB PP_DUMMY PP_IDLE и PP_EOBFB (obfuscate-bytes
+# в конфигах); 1 — нет такого (или запись битая)
+_wgobf_preset() {
+  local name="$1" line
+  if [[ "$name" == main ]]; then
+    PP_PORT=$(wgobf_get PORT); PP_KEY=$(wgobf_get KEY); PP_MASK=$(wgobf_get MASKING); PP_OBFB=0
+    PP_DUMMY=$(wgobf_get DUMMY); PP_IDLE=$(wgobf_get IDLE)
+    [[ "$PP_DUMMY" =~ ^(0|[1-9][0-9]{0,3})$ ]] && (( PP_DUMMY <= 1024 )) || PP_DUMMY=4
+    [[ "$PP_IDLE" =~ ^[1-9][0-9]{1,4}$ ]] && (( PP_IDLE <= 86400 )) || PP_IDLE=300
+    [[ "$PP_MASK" =~ ^(STUN|NONE)$ ]] || PP_MASK=STUN
+    PP_EOBFB=0
+    return 0
+  fi
+  [[ "$name" =~ $WGOBF_PRESET_RE ]] || return 1
+  line=$(wgobf_get "P_$name")
+  [[ -n "$line" ]] || return 1
+  IFS='|' read -r PP_PORT PP_KEY PP_MASK PP_OBFB PP_DUMMY PP_IDLE _ <<< "$line"
+  _wgobf_preset_ok "$PP_PORT" "$PP_KEY" "$PP_MASK" "$PP_OBFB" "$PP_DUMMY" "$PP_IDLE" >/dev/null || return 1
+  # Как в Phobos: obfuscate-bytes 0 у MEDIA — 16 (в конфигах — всегда явно)
+  if [[ "$PP_MASK" == MEDIA ]] && (( PP_OBFB == 0 )); then PP_EOBFB=16; else PP_EOBFB="$PP_OBFB"; fi
+}
+
+# Проверка значений профиля; причина — в stdout
+_wgobf_preset_ok() {  # порт ключ маскировка obfb dummy idle
+  valid_port "$1" || { echo "порт — число 1-65535"; return 1; }
+  [[ "$2" =~ ^[A-Za-z0-9]{16,255}$ ]] || { echo "ключ — 16-255 латинских букв и цифр"; return 1; }
+  shift 2
+  _wgobf_opts_ok "$@"
+}
+
+# Меняемые настройки профиля (порт и ключ основного — из его установки, их не проверяем)
+_wgobf_opts_ok() {  # маскировка obfb dummy idle
+  set -- "" "" "$@"           # номера аргументов — как в _wgobf_preset_ok
+  [[ "$3" =~ ^(STUN|NONE|MEDIA)$ ]] || { echo "маскировка: STUN | NONE | MEDIA"; return 1; }
+  # Без ведущих нулей: «016» bash счёл бы восьмеричным
+  [[ "$4" =~ ^(0|[1-9][0-9]{0,3})$ ]] && (( $4 == 0 || ($4 >= 4 && $4 <= 1500) )) \
+    || { echo "obfuscate-bytes: 0 (весь пакет) или 4-1500"; return 1; }
+  [[ "$5" =~ ^(0|[1-9][0-9]{0,3})$ ]] && (( $5 <= 1024 )) || { echo "max-dummy: 0-1024"; return 1; }
+  [[ "$6" =~ ^[1-9][0-9]{1,4}$ ]] && (( $6 <= 86400 )) || { echo "idle-timeout: 10-86400 секунд"; return 1; }
+}
+
+# Движок профиля: ClusterM — классический wg-obfuscator; phobos — форк с MEDIA и obfuscate-bytes
+_wgobf_engine() {  # маскировка obfb
+  if [[ "$1" == MEDIA ]] || (( ${2:-0} > 0 )); then echo phobos; else echo clusterm; fi
+}
+
+_wgobf_preset_unit() { echo "awg-wgobf-p-$1.service"; }
+_wgobf_preset_conf() { echo "$WGOBF_DIR/p-$1.conf"; }
+_wgobf_preset_tag() { echo "$WGOBF_TAG-p-$1"; }
+
+wgobf_preset_exists() { [[ "$1" == main ]] || { [[ "$1" =~ $WGOBF_PRESET_RE ]] && _wgobf_preset "$1"; }; }
+
+# Профиль клиента: заданный и существующий, иначе основной
+wgobf_client_preset() {
+  local p
+  [[ "$1" =~ ^[A-Za-z0-9_-]{1,32}$ ]] && p=$(wgobf_get "C_$1")
+  if [[ -n "${p:-}" ]] && wgobf_preset_exists "$p"; then echo "$p"; else echo main; fi
+}
+
+# Профиль новых клиентов
+wgobf_default_preset() {
+  local p
+  p=$(wgobf_get DEFP)
+  if [[ -n "$p" ]] && wgobf_preset_exists "$p"; then echo "$p"; else echo main; fi
+}
+
+# Все порты обфускатора: основной и профилей
+wgobf_ports() {
+  local p
+  wgobf_get PORT
+  while IFS= read -r p; do _wgobf_preset "$p" && echo "$PP_PORT"; done < <(wgobf_presets)
+}
+
 # Порт закреплён за режимом, даже когда его службы остановлены.
 wgobf_owns_port() {
   wgobf_installed || return 1
-  [[ "$1" == "$(wgobf_get PORT)" || "$1" == "$(wgobf_get WG_PORT)" ]]
+  [[ "$1" == "$(wgobf_get WG_PORT)" ]] && return 0
+  grep -qxF -- "$1" <<< "$(wgobf_ports)"
 }
 
 wgobf_clients() { sed -n 's/^# client=//p' "$WGOBF_WG_CONF" 2>/dev/null || true; }
 wgobf_bin_version() { "$WGOBF_BIN" --help 2>&1 | grep -oE 'Obfuscator v[0-9.]+' | head -1 | awk '{print $2}' || true; }
+# Форк собран из закреплённого коммита — метка рядом с программой
+wgobf_ph_ready() { [[ -x "$WGOBF_PH_BIN" && "$(cat "$WGOBF_PH_BIN.commit" 2>/dev/null)" == "$WGOBF_PH_COMMIT" ]]; }
 wgobf_running() { unit_active "$WGOBF_UNIT" && ip link show "$WGOBF_IF" &>/dev/null; }
+
+# Строка AllowedIPs пира клиента в wgobf0.conf: «10.x.y.z/32[, fd..::n/128]»
+_wgobf_peer_allowed() {
+  awk -v t="# client=$1" '$0 == t {f = 1; next} f && /^\[/ {exit}
+    f && /^AllowedIPs[ \t]*=/ {sub(/^AllowedIPs[ \t]*=[ \t]*/, ""); print; exit}' "$WGOBF_WG_CONF" 2>/dev/null
+}
+
+wgobf_client_pub() {
+  awk -v t="# client=$1" '$0 == t {f = 1; next} f && /^\[/ {exit}
+    f && /^PublicKey[ \t]*=/ {sub(/^PublicKey[ \t]*=[ \t]*/, ""); print; exit}' "$WGOBF_WG_CONF" 2>/dev/null
+}
 
 # ── Правила iptables (PostUp / PostDown wgobf0) ───────────
 # MASQUERADE через «! -o wgobf0», а не по имени аплинка: переименование
 # интерфейса у хостера после перезагрузки ничего не ломает.
 wgobf_fw_run() {
   local t net wg_port
-  for t in filter nat; do ipt_del_tagged "$t" "$WGOBF_TAG"; done
+  for t in filter nat; do ipt_del_tagged "$t" "$WGOBF_TAG"; ip6t_del_tagged "$t" "$WGOBF_TAG"; done
   [[ "${1:-}" == up ]] || return 0
   net=$(wgobf_get NET); wg_port=$(wgobf_get WG_PORT)
   [[ -n "$net" && -n "$wg_port" ]] || { echo "wgobf-fw: в $WGOBF_STATE нет NET/WG_PORT" >&2; return 1; }
@@ -9184,8 +10220,72 @@ wgobf_fw_run() {
   iptables -t nat -A POSTROUTING -s "$net" ! -o "$WGOBF_IF" -j MASQUERADE -m comment --comment "$WGOBF_TAG" || return 1
   iptables -I FORWARD 1 -i "$WGOBF_IF" -j ACCEPT -m comment --comment "$WGOBF_TAG" || return 1
   iptables -I FORWARD 1 -o "$WGOBF_IF" -j ACCEPT -m comment --comment "$WGOBF_TAG" || return 1
-  # Порт WireGuard — только для обфускатора, который ходит через lo
+  # Порт WireGuard — только для обфускатора, который ходит через lo. WireGuard
+  # слушает и IPv6 — там он тоже закрыт (нет ip6tables — нет и правила)
   iptables -I INPUT 1 -p udp --dport "$wg_port" ! -i lo -j DROP -m comment --comment "$WGOBF_TAG" || return 1
+  if command -v ip6tables &>/dev/null; then
+    ip6tables -I INPUT 1 -p udp --dport "$wg_port" ! -i lo -j DROP -m comment --comment "$WGOBF_TAG" 2>/dev/null \
+      || echo "wgobf-fw: ip6tables: порт WireGuard по IPv6 не закрыт" >&2
+  fi
+  # IPv6 клиентов — не повод не поднять wgobf0: без этих правил у них не будет только IPv6
+  if [[ "$(wgobf_get IPV6)" == 1 ]] && ! wgobf_fw6_up; then
+    echo "wgobf-fw: правила IPv6 не встали — у клиентов работает только IPv4" >&2
+  fi
+  return 0
+}
+
+# IPv6 в туннеле: NAT66 за адрес сервера, к клиентам — только ответы.
+# Включённая пересылка IPv6 выключает приём RA на интерфейсах с accept_ra=1 —
+# сервер с адресом по SLAAC потерял бы свой IPv6: на аплинке — accept_ra=2.
+wgobf_fw6_up() {
+  local net6 dev p
+  net6=$(wgobf_get NET6)
+  [[ "$net6" =~ ^fd[0-9a-f]{2}(:[0-9a-f]{1,4}){3}::/64$ ]] || { echo "wgobf-fw: в $WGOBF_STATE нет NET6" >&2; return 1; }
+  command -v ip6tables &>/dev/null || { echo "wgobf-fw: нет ip6tables" >&2; return 1; }
+  for dev in $(ip -6 route show default 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1)}' | sort -u); do
+    [[ "$dev" =~ ^[A-Za-z0-9_@-]{1,15}$ ]] || continue
+    [[ "$(sysctl -n "net.ipv6.conf.$dev.accept_ra" 2>/dev/null)" == 1 ]] \
+      && sysctl -qw "net.ipv6.conf.$dev.accept_ra=2" 2>/dev/null
+  done
+  sysctl -qw net.ipv6.conf.all.forwarding=1 2>/dev/null || { echo "wgobf-fw: пересылка IPv6 не включилась" >&2; return 1; }
+  ip6tables -t nat -A POSTROUTING -s "$net6" ! -o "$WGOBF_IF" -j MASQUERADE -m comment --comment "$WGOBF_TAG" || return 1
+  ip6tables -I FORWARD 1 -i "$WGOBF_IF" -j ACCEPT -m comment --comment "$WGOBF_TAG" || return 1
+  ip6tables -I FORWARD 1 -o "$WGOBF_IF" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT \
+    -m comment --comment "$WGOBF_TAG" || return 1
+  # DNS у клиентов — адреса IPv4 (их перехватывает шифрованный DNS Тулзы); DNS и
+  # DoT по IPv6 шли бы мимо него — отказ сразу, система спросит по IPv4
+  for p in "udp 53" "tcp 53" "tcp 853" "udp 853"; do
+    ip6tables -I FORWARD 1 -i "$WGOBF_IF" -p "${p% *}" --dport "${p#* }" -j REJECT \
+      -m comment --comment "$WGOBF_TAG" || return 1
+  done
+  wgobf_fw6_routes
+}
+
+# Адрес IPv6 клиента по его IPv4: ::<номер в /24, шестнадцатерично>
+wgobf_v6_of() {  # 10.x.y.N → fd..::n
+  local net6
+  net6=$(wgobf_get NET6)
+  [[ -n "$net6" && "$1" =~ \.([0-9]{1,3})$ ]] || return 1
+  printf '%s%x\n' "${net6%/64}" "${BASH_REMATCH[1]}"
+}
+
+# Клиенты в туннелях (WARP, Xray, exit-ноды) — без IPv6: туннели ведут только
+# IPv4, иначе сайты по IPv6 видели бы адрес сервера. Отказ сразу (ICMP) —
+# приложение переходит на IPv4 без ожидания.
+wgobf_fw6_routes() {
+  local f line ip6
+  ip6t_del_tagged filter "$WGOBF_TAG-v6r"
+  [[ "$(wgobf_get IPV6)" == 1 ]] && command -v ip6tables &>/dev/null || return 0
+  while IFS= read -r f; do
+    [[ -f "$f" ]] || continue
+    while IFS= read -r line; do
+      line="${line//[[:space:]]/}"
+      valid_ip "${line%%|*}" && ip6=$(wgobf_v6_of "${line%%|*}") || continue
+      ip6tables -I FORWARD 1 -i "$WGOBF_IF" -s "$ip6" -j REJECT --reject-with icmp6-adm-prohibited \
+        -m comment --comment "$WGOBF_TAG-v6r" 2>/dev/null || echo "wgobf-fw: правило IPv6 для $ip6 не встало" >&2
+    done < "$f"
+  done < <(wgobf_route_files)
+  return 0
 }
 
 # Ubuntu 25.10+ держит wg-quick в профиле AppArmor: хуки PostUp/PostDown
@@ -9218,32 +10318,34 @@ _wgobf_apparmor() {  # [drop]
   return 0
 }
 
-_wgobf_write_service_files() {
-  local clean
-  emit_script "$WGOBF_FW" 'wgobf_fw_run "$@"' WGOBF_STATE WGOBF_TAG WGOBF_IF \
-    ipt_del_grep ipt_del_tagged wgobf_get wgobf_fw_run || return 1
-  _wgobf_apparmor || true
-  clean=$(wgobf_get ALLOW_CLEAN)
-  # masking = AUTO: сервер понимает и STUN, и голый XOR — режим выбирает клиент
-  write_file "$WGOBF_OBF_CONF" 600 <<EOF
-# AWG Toolza — серверный wg-obfuscator для $WGOBF_IF. Перезаписывается awg2.
-[main]
-source-if = 0.0.0.0
-source-lport = $(wgobf_get PORT)
-target = 127.0.0.1:$(wgobf_get WG_PORT)
-key = $(wgobf_get KEY)
-masking = AUTO
-$([[ "$clean" == 1 ]] && echo "allow-clean = true")
-verbose = INFO
-EOF
-  write_unit "$WGOBF_UNIT" <<EOF
+# Секция серверного конфига профиля (main — основной)
+_wgobf_server_section() {  # профиль
+  _wgobf_preset "$1" || return 1
+  echo "[$1]"
+  echo "source-if = 0.0.0.0"
+  echo "source-lport = $PP_PORT"
+  echo "target = 127.0.0.1:$(wgobf_get WG_PORT)"
+  echo "key = $PP_KEY"
+  # AUTO: сервер понимает и STUN, и голый XOR — режим выбирает клиент. MEDIA —
+  # явно, obfuscate-bytes — после неё: у форка MEDIA ставит 16, только если
+  # obfuscate-bytes ещё 0, и от порядка строк зависело бы, сойдутся ли стороны
+  if [[ "$PP_MASK" == MEDIA ]]; then echo "masking = MEDIA"; else echo "masking = AUTO"; fi
+  [[ "$(_wgobf_engine "$PP_MASK" "$PP_OBFB")" == phobos ]] && echo "obfuscate-bytes = $PP_EOBFB"
+  [[ "$1" == main && "$(wgobf_get ALLOW_CLEAN)" == 1 ]] && echo "allow-clean = true"
+  echo "max-dummy = $PP_DUMMY"
+  echo "idle-timeout = $PP_IDLE"
+  echo "verbose = INFO"
+}
+
+_wgobf_unit_text() {  # описание программа конфиг
+  cat <<EOF
 [Unit]
-Description=AWG Toolza — wg-obfuscator для $WGOBF_IF
+Description=$1
 After=network-online.target wg-quick@$WGOBF_IF.service
 Wants=network-online.target
 
 [Service]
-ExecStart=$WGOBF_BIN -c $WGOBF_OBF_CONF
+ExecStart=$2 -c $3
 Restart=always
 RestartSec=5
 NoNewPrivileges=yes
@@ -9258,24 +10360,93 @@ WantedBy=multi-user.target
 EOF
 }
 
-wgobf_start() {
-  local out
-  systemctl enable "wg-quick@$WGOBF_IF" "$WGOBF_UNIT" &>/dev/null || true
-  if ! out=$(systemctl restart "wg-quick@$WGOBF_IF" 2>&1) || ! ip link show "$WGOBF_IF" &>/dev/null; then
-    err "$WGOBF_IF не поднялся"
-    [[ -n "$out" ]] && sed 's/^/    /' <<< "$out"
-    journalctl -u "wg-quick@$WGOBF_IF" -n 10 --no-pager 2>/dev/null | sed 's/^/    /'
-    return 1
-  fi
-  systemctl restart "$WGOBF_UNIT" &>/dev/null
+# Скрипт правил wgobf0 (хуки PostUp/PostDown) — работает и без awg2
+_wgobf_emit_fw() {
+  emit_script "$WGOBF_FW" 'wgobf_fw_run "$@"' WGOBF_STATE WGOBF_TAG WGOBF_IF WARP_PEERS XRAY_PEERS EXITS_PEERS \
+    ipt_del_grep ipt_del_tagged ip6t_del_tagged valid_ip wgobf_get wgobf_route_files wgobf_v6_of \
+    wgobf_fw6_routes wgobf_fw6_up wgobf_fw_run
+}
+
+_wgobf_write_service_files() {
+  local p f bin
+  _wgobf_emit_fw || return 1
+  _wgobf_apparmor || true
+  { echo "# AWG Toolza — серверный wg-obfuscator для $WGOBF_IF. Перезаписывается awg2."
+    _wgobf_server_section main; } | write_file "$WGOBF_OBF_CONF" 600 || return 1
+  _wgobf_unit_text "AWG Toolza — wg-obfuscator для $WGOBF_IF" "$WGOBF_BIN" "$WGOBF_OBF_CONF" | write_unit "$WGOBF_UNIT"
+  while IFS= read -r p; do
+    _wgobf_preset "$p" || continue
+    if [[ "$(_wgobf_engine "$PP_MASK" "$PP_OBFB")" == phobos ]]; then bin="$WGOBF_PH_BIN"; else bin="$WGOBF_BIN"; fi
+    { echo "# AWG Toolza — профиль обфускации $p для $WGOBF_IF. Перезаписывается awg2."
+      _wgobf_server_section "$p"; } | write_file "$(_wgobf_preset_conf "$p")" 600 || return 1
+    _wgobf_unit_text "AWG Toolza — обфускатор $WGOBF_IF, профиль $p" "$bin" "$(_wgobf_preset_conf "$p")" \
+      | write_unit "$(_wgobf_preset_unit "$p")"
+  done < <(wgobf_presets)
+  # Профиля больше нет — его служба и конфиг прочь
+  for f in "$WGOBF_DIR"/p-*.conf; do
+    [[ -f "$f" ]] || continue
+    p="${f##*/p-}"; p="${p%.conf}"
+    grep -qxF -- "$p" <<< "$(wgobf_presets)" || _wgobf_preset_drop_unit "$p"
+  done
+  return 0
+}
+
+_wgobf_preset_drop_unit() {  # профиль
+  [[ "$1" =~ $WGOBF_PRESET_RE ]] || return 0
+  remove_unit "$(_wgobf_preset_unit "$1")"
+  rm -f "$(_wgobf_preset_conf "$1")"
+}
+
+_wgobf_journal() { journalctl -u "$1" -n 10 --no-pager 2>/dev/null | sed 's/^/    /'; }
+
+# Запустить (перезапустить) обфускатор одного профиля
+_wgobf_preset_start() {  # профиль
+  local u
+  if [[ "$1" == main ]]; then u="$WGOBF_UNIT"; else u=$(_wgobf_preset_unit "$1"); fi
+  systemctl enable "$u" &>/dev/null || true
+  systemctl restart "$u" &>/dev/null
   sleep 1
-  unit_active "$WGOBF_UNIT" && return 0
-  err "wg-obfuscator не запустился:"
-  journalctl -u "$WGOBF_UNIT" -n 10 --no-pager 2>/dev/null | sed 's/^/    /'
+  unit_active "$u" && return 0
+  if [[ "$1" == main ]]; then err "wg-obfuscator не запустился:"; else err "Обфускатор профиля $1 не запустился:"; fi
+  _wgobf_journal "$u"
   return 1
 }
 
-wgobf_restart() { _wgobf_write_service_files && wgobf_start; }
+wgobf_start() {
+  local out p rc=0
+  systemctl enable "wg-quick@$WGOBF_IF" &>/dev/null || true
+  if ! out=$(systemctl restart "wg-quick@$WGOBF_IF" 2>&1) || ! ip link show "$WGOBF_IF" &>/dev/null; then
+    err "$WGOBF_IF не поднялся"
+    [[ -n "$out" ]] && sed 's/^/    /' <<< "$out"
+    _wgobf_journal "wg-quick@$WGOBF_IF"
+    return 1
+  fi
+  _wgobf_preset_start main || return 1
+  while IFS= read -r p; do _wgobf_preset_start "$p" || rc=1; done < <(wgobf_presets)
+  return "$rc"
+}
+
+# Нужен ли форк Phobos: хоть один профиль с MEDIA или obfuscate-bytes
+_wgobf_need_ph() {
+  local p
+  while IFS= read -r p; do
+    _wgobf_preset "$p" && [[ "$(_wgobf_engine "$PP_MASK" "$PP_OBFB")" == phobos ]] && return 0
+  done < <(wgobf_presets)
+  return 1
+}
+
+_wgobf_ph_prepare() {
+  wgobf_ph_ready && return 0
+  need_cmds git:git make:make gcc:gcc || return 1
+  run_step "Сборка обфускатора Phobos $WGOBF_PH_VERSION" _wgobf_ph_build
+}
+
+wgobf_restart() {
+  if _wgobf_need_ph && ! _wgobf_ph_prepare; then
+    warn "Обфускатор Phobos не собрался — профили с MEDIA и obfuscate-bytes не заработают"
+  fi
+  _wgobf_write_service_files && wgobf_start
+}
 
 # Изменения пиров — без обрыва подключённых клиентов.
 _wgobf_sync() {
@@ -9301,6 +10472,35 @@ _wgobf_build() {
   return 1
 }
 
+# Форк из Phobos: из большого репозитория — только каталог обфускатора (без
+# готовых программ bin/) закреплённого коммита; коммит по SHA подделать нельзя.
+# Старый git без частичного клона (--filter) скачает коммит целиком.
+_wgobf_ph_fetch() {  # каталог
+  local d="$1"
+  git init -q "$d" && git -C "$d" remote add origin "$WGOBF_PH_REPO" \
+    && git -C "$d" config core.sparseCheckout true \
+    && printf '%s/\n!%s/bin/\n' "$WGOBF_PH_SRC" "$WGOBF_PH_SRC" > "$d/.git/info/sparse-checkout" || return 1
+  git -C "$d" fetch -q --depth 1 --filter=blob:none origin "$WGOBF_PH_COMMIT" 2>/dev/null \
+    || git -C "$d" fetch -q --depth 1 origin "$WGOBF_PH_COMMIT" || return 1
+  git -C "$d" -c advice.detachedHead=false checkout -q FETCH_HEAD \
+    && [[ "$(git -C "$d" rev-parse HEAD)" == "$WGOBF_PH_COMMIT" && -f "$d/$WGOBF_PH_SRC/Makefile" ]]
+}
+
+_wgobf_ph_build() {
+  local src
+  src=$(mktemp -d /tmp/awg2.wgobfph.XXXXXX) || return 1
+  if _wgobf_ph_fetch "$src/s" \
+     && make -C "$src/s/$WGOBF_PH_SRC" RELEASE=1 \
+     && install -D -m 755 "$src/s/$WGOBF_PH_SRC/wg-obfuscator" "$WGOBF_PH_BIN.new" \
+     && mv -f "$WGOBF_PH_BIN.new" "$WGOBF_PH_BIN" \
+     && echo "$WGOBF_PH_COMMIT" > "$WGOBF_PH_BIN.commit"; then
+    rm -rf "$src"; return 0
+  fi
+  echo "сборка не удалась (коммит $WGOBF_PH_COMMIT из $WGOBF_PH_REPO)"
+  rm -rf "$src" "$WGOBF_PH_BIN.new"
+  return 1
+}
+
 _wgobf_prepare() {
   need_cmds wg:wireguard-tools wg-quick:wireguard-tools git:git make:make gcc:gcc || return 1
   command -v qrencode &>/dev/null || apt_install qrencode &>/dev/null || true
@@ -9311,154 +10511,295 @@ _wgobf_prepare() {
     return 1
   fi
   ip link del dev wgobfchk 2>/dev/null || true
-  [[ "$(wgobf_bin_version)" == "$WGOBF_VERSION" ]] && return 0
-  run_step "Сборка wg-obfuscator $WGOBF_VERSION" _wgobf_build
+  if [[ "$(wgobf_bin_version)" != "$WGOBF_VERSION" ]]; then
+    run_step "Сборка wg-obfuscator $WGOBF_VERSION" _wgobf_build || return 1
+  fi
+  # Профили с MEDIA (из бэкапа) — без форка они не поднимутся, основной — да
+  if _wgobf_need_ph && ! _wgobf_ph_prepare; then
+    warn "Обфускатор Phobos не собрался — профили с MEDIA и obfuscate-bytes не заработают"
+  fi
+  return 0
 }
 
 # ── Комплект клиента ──────────────────────────────────────
-# /root/wgobf/<имя>/. Ключи берутся из уже выпущенного wg.conf, поэтому
-# комплект можно перевыпустить после смены настроек, не трогая ключи.
-wgobf_write_bundle() {  # имя [priv addr psk]
-  local name="$1" priv="${2:-}" addr="${3:-}" psk="${4:-}" dir="$WGOBF_CLIENTS/$1"
-  local ep port key mask mtu dns srv allowed
+# /root/wgobf/<имя>/. Ключи берутся из уже выпущенного wg.conf, адреса — из
+# пира в wgobf0.conf, поэтому комплект можно перевыпустить после смены
+# настроек, профиля или IPv6, не трогая ключи.
+wgobf_write_bundle() {  # имя [приватный ключ psk]
+  local name="$1" priv="${2:-}" psk="${3:-}" dir="$WGOBF_CLIENTS/$1"
+  local ep preset eng mtu dns srv allowed addr
   if [[ -z "$priv" ]]; then
     priv=$(sed -n 's/^PrivateKey = //p' "$dir/wg.conf" 2>/dev/null | head -1)
-    addr=$(sed -n 's/^Address = //p' "$dir/wg.conf" 2>/dev/null | head -1)
     psk=$(sed -n 's/^PresharedKey = //p' "$dir/wg.conf" 2>/dev/null | head -1)
-    [[ -n "$priv" && -n "$addr" ]] || { err "Нет ключей клиента $name в $dir/wg.conf"; return 1; }
+    [[ -n "$priv" ]] || { err "Нет ключей клиента $name в $dir/wg.conf"; return 1; }
   fi
-  ep=$(wgobf_get ENDPOINT); port=$(wgobf_get PORT); key=$(wgobf_get KEY)
-  mask=$(wgobf_get MASKING); mtu=$(wgobf_get MTU); dns=$(wgobf_get DNS); srv=$(wgobf_get SERVER_PUB)
+  addr=$(_wgobf_peer_allowed "$name")
+  [[ -n "$addr" ]] || { err "Клиента $name нет в $WGOBF_IF.conf"; return 1; }
+  preset=$(wgobf_client_preset "$name")
+  _wgobf_preset "$preset" || { err "Профиль $preset недоступен"; return 1; }
+  eng=$(_wgobf_engine "$PP_MASK" "$PP_OBFB")
+  ep=$(wgobf_get ENDPOINT); mtu=$(wgobf_get MTU); dns=$(wgobf_get DNS); srv=$(wgobf_get SERVER_PUB)
   # «Весь интернет, кроме сервера»: пакеты обфускатора к серверу иначе
   # уйдут в сам туннель
   allowed=$(py allowed-except "$ep") || return 1
   mkdir -p "$dir" && chmod 700 "$WGOBF_CLIENTS" "$dir"
-  # Локальный порт обфускатора у клиента = порт сервера: у клиента с
-  # несколькими такими серверами порты не столкнутся
-  write_file "$dir/wg.conf" 600 <<EOF
-[Interface]
-PrivateKey = $priv
-Address = $addr
-DNS = $dns
-MTU = $mtu
-
-[Peer]
-PublicKey = $srv
-PresharedKey = $psk
-Endpoint = 127.0.0.1:$port
-AllowedIPs = $allowed
-PersistentKeepalive = 25
-EOF
-  write_file "$dir/obfuscator.conf" 600 <<EOF
-[main]
-source-if = 127.0.0.1
-source-lport = $port
-target = $ep:$port
-key = $key
-masking = $mask
-verbose = INFO
-EOF
+  # Локальный порт обфускатора у клиента = порт профиля на сервере: у клиента
+  # с несколькими такими серверами (и профилями) порты не столкнутся
+  {
+    printf '[Interface]\nPrivateKey = %s\nAddress = %s\nDNS = %s\nMTU = %s\n\n[Peer]\nPublicKey = %s\n' \
+      "$priv" "$addr" "$dns" "$mtu" "$srv"
+    [[ -z "$psk" ]] || printf 'PresharedKey = %s\n' "$psk"
+    printf 'Endpoint = 127.0.0.1:%s\nAllowedIPs = %s\nPersistentKeepalive = 25\n' "$PP_PORT" "$allowed"
+  } | write_file "$dir/wg.conf" 600 || return 1
+  { echo "[main]"; _wgobf_client_instance "$ep"; } | write_file "$dir/obfuscator.conf" 600 || return 1
   rm -f "$dir/wg-direct.conf"
+  # Чистый WireGuard — через порт основного профиля (allow-clean есть только там)
   if [[ "$(wgobf_get ALLOW_CLEAN)" == 1 ]]; then
-    sed -e "s|^Endpoint = .*|Endpoint = $ep:$port|" -e 's|^AllowedIPs = .*|AllowedIPs = 0.0.0.0/0, ::/0|' \
+    sed -e "s|^Endpoint = .*|Endpoint = $ep:$(wgobf_get PORT)|" -e 's|^AllowedIPs = .*|AllowedIPs = 0.0.0.0/0, ::/0|' \
       "$dir/wg.conf" | write_file "$dir/wg-direct.conf" 600
   fi
-  # Формат Phobos: без obfuscate-bytes и маскировки MEDIA — их сервер
-  # ClusterM не понимает (проверено вживую)
-  { cat "$dir/wg.conf"; printf '\n[instance]\ntarget = %s:%s\nkey = %s\nmasking = %s\nmax-dummy = 4\n' \
-      "$ep" "$port" "$key" "$mask"; } | write_file "$dir/phobos.conf" 600
+  # Формат Phobos: wg.conf + [instance] со всеми обязательными полями
+  { cat "$dir/wg.conf"; printf '\n[instance]\n'; _wgobf_client_instance "$ep" phobos; } | write_file "$dir/phobos.conf" 600
   py phobos-link "$dir/phobos.conf" "$name" | write_file "$dir/phobos-link.txt" 600
-  _wgobf_write_keenetic "$name" "$dir"
-  _wgobf_write_readme "$name" "$dir"
-  _wgobf_write_installer "$name" "$dir"
+  _wgobf_write_keenetic "$name" "$dir" "$preset" "$eng"
+  _wgobf_write_readme "$name" "$dir" "$preset" "$eng"
+  _wgobf_write_installer "$name" "$dir" "$preset" "$eng"
+  echo "$WGOBF_BUNDLE_V" | write_file "$dir/.v" 600
+}
+
+# Клиентская сторона обфускатора (после _wgobf_preset): для obfuscator.conf и
+# секции [instance]. Порядок полей Phobos: source-if … masking, verbose,
+# idle-timeout, max-dummy; obfuscate-bytes — сразу после masking.
+_wgobf_client_instance() {  # адрес сервера [phobos]
+  echo "source-if = 127.0.0.1"
+  echo "source-lport = $PP_PORT"
+  echo "target = $1:$PP_PORT"
+  echo "key = $PP_KEY"
+  echo "masking = $PP_MASK"
+  [[ "$(_wgobf_engine "$PP_MASK" "$PP_OBFB")" == phobos ]] && echo "obfuscate-bytes = $PP_EOBFB"
+  if [[ "${2:-}" == phobos ]]; then
+    echo "verbose = INFO"; echo "idle-timeout = $PP_IDLE"; echo "max-dummy = $PP_DUMMY"
+  else
+    echo "max-dummy = $PP_DUMMY"; echo "idle-timeout = $PP_IDLE"; echo "verbose = INFO"
+  fi
+}
+
+# Комплект старого формата (или его нет) — собрать заново
+wgobf_bundle_fresh() {  # имя
+  local dir="$WGOBF_CLIENTS/$1"
+  [[ -f "$dir/phobos-link.txt" && -f "$dir/keenetic.txt" && "$(cat "$dir/.v" 2>/dev/null)" == "$WGOBF_BUNDLE_V" ]] \
+    || wgobf_write_bundle "$1"
+}
+
+_wgobf_preset_label() {  # профиль → «основной» | «профиль X»
+  if [[ "$1" == main ]]; then echo "основной профиль"; else echo "профиль $1"; fi
 }
 
 _wgobf_write_keenetic() {
-  local name="$1" dir="$2"
+  local name="$1" dir="$2" preset="$3" eng="$4"
   {
-    echo "Keenetic + AWG Manager — клиент $name"
+    echo "Keenetic + AWG Manager — клиент $name ($(_wgobf_preset_label "$preset"): $PP_MASK)"
     echo ""
-    echo "Способ 1 — вкладка «Phobos», одной вставкой в НИЖНЕЕ поле."
+    echo "Способ 1 — ссылкой установки, в ВЕРХНЕЕ поле."
+    echo "Бот или панель Тулзы: карточка клиента → «Ссылка установки». AWG Manager → Новый"
+    echo "туннель → «Phobos» → поле «Ссылка установки Phobos». Ссылка срабатывает один раз."
+    echo ""
+    echo "Способ 2 — вкладка «Phobos», одной вставкой в НИЖНЕЕ поле."
     echo "AWG Manager → Новый туннель → «Phobos» → поле «Или конфиг .conf с секцией"
     echo "[instance] / ссылка phobos://» → ссылка из phobos-link.txt (или phobos.conf)."
-    echo "Поле «Ссылка установки Phobos» — пустым. Во вкладке «Обфускатор» НЕ включать"
-    echo "obfuscate-bytes и MEDIA: сервер их не понимает, связь пропадёт."
-    echo ""
-    echo "Способ 2 — вкладка «ClusterM», поля руками:"
-    echo "Сервер (host:port) обфускатора: $(wgobf_get ENDPOINT):$(wgobf_get PORT)"
-    echo "Ключ:                          $(wgobf_get KEY)"
-    echo "Маскировка:                    $(wgobf_get MASKING)"
-    echo "max-dummy:                     4"
-    echo "idle-timeout:                  0"
-    echo ""
-    echo "Конфиг WireGuard (.conf) — всё от [Interface] до конца:"
-    echo ""
-    cat "$dir/wg.conf"
+    if [[ "$eng" == clusterm ]]; then
+      echo "Во вкладке «Обфускатор» НЕ включать obfuscate-bytes и MEDIA: этот профиль"
+      echo "сервера их не понимает, связь пропадёт. MEDIA — в отдельном профиле обфускации."
+      echo ""
+      echo "Способ 3 — вкладка «ClusterM», поля руками:"
+      echo "Сервер (host:port) обфускатора: $(wgobf_get ENDPOINT):$PP_PORT"
+      echo "Ключ:                          $PP_KEY"
+      echo "Маскировка:                    $PP_MASK"
+      echo "max-dummy:                     $PP_DUMMY"
+      echo "idle-timeout:                  $PP_IDLE"
+      echo ""
+      echo "Конфиг WireGuard (.conf) — всё от [Interface] до конца:"
+      echo ""
+      cat "$dir/wg.conf"
+    else
+      echo "Профиль с $([[ "$PP_MASK" == MEDIA ]] && echo "маскировкой MEDIA" || echo "obfuscate-bytes") — только вкладка «Phobos»:"
+      echo "у ClusterM этих настроек нет. obfuscate-bytes = $PP_EOBFB уже в ссылке, менять не нужно."
+    fi
   } | write_file "$dir/keenetic.txt" 600
 }
 
 _wgobf_write_readme() {
-  local name="$1" dir="$2"
+  local name="$1" dir="$2" preset="$3" eng="$4"
   {
     echo "WG + обфускатор — клиент $name"
-    echo "Сервер: $(wgobf_get ENDPOINT):$(wgobf_get PORT) (UDP), маскировка: $(wgobf_get MASKING)"
+    echo "Сервер: $(wgobf_get ENDPOINT):$PP_PORT (UDP), $(_wgobf_preset_label "$preset"), маскировка: $PP_MASK"
+    [[ "$eng" == clusterm ]] || echo "obfuscate-bytes: $PP_EOBFB — нужен обфускатор Phobos (форк wg-obfuscator), не ClusterM"
     echo ""
     echo "Файлы:"
     echo "  wg.conf          — WireGuard (Endpoint 127.0.0.1 — там слушает обфускатор)"
-    echo "  obfuscator.conf  — wg-obfuscator $WGOBF_VERSION"
+    if [[ "$eng" == clusterm ]]; then echo "  obfuscator.conf  — wg-obfuscator $WGOBF_VERSION (или обфускатор Phobos)"
+    else echo "  obfuscator.conf  — обфускатор Phobos $WGOBF_PH_VERSION"; fi
     echo "  install-linux.sh — всё на Debian/Ubuntu одной командой"
     echo "  keenetic.txt     — AWG Manager на Keenetic"
     echo "  phobos.conf      — формат Phobos (wg.conf + [instance])"
     echo "  phobos-link.txt  — то же ссылкой phobos://"
     [[ -f "$dir/wg-direct.conf" ]] && echo "  wg-direct.conf   — БЕЗ обфускатора (телефоны); DPI видит его как WireGuard"
     echo ""
-    echo "Linux (Debian/Ubuntu): sudo bash install-linux.sh"
+    echo "Linux (Debian/Ubuntu): sudo bash install-linux.sh (компьютер или ноутбук, не VPN-сервер)"
     echo ""
-    echo "Windows / macOS:"
-    echo "  1. wg-obfuscator $WGOBF_VERSION: https://github.com/ClusterM/wg-obfuscator/releases/tag/$WGOBF_VERSION"
-    echo "  2. wg-obfuscator -c obfuscator.conf (окно не закрывать)"
-    echo "  3. wg.conf — в приложение WireGuard"
-    echo ""
-    echo "OpenWrt: https://github.com/ClusterM/wg-obfuscator/blob/master/docs/OPENWRT.md"
-    echo "Android: https://github.com/ClusterM/wg-obfuscator-android + приложение WireGuard."
+    echo "Windows, Android: приложение Phobos (github.com/Ground-Zerro/Phobos, папки windows и mobil)"
+    echo "  — импорт ссылки из phobos-link.txt."
+    if [[ "$eng" == clusterm ]]; then
+      echo "Или wg-obfuscator $WGOBF_VERSION (Windows, macOS):"
+      echo "  1. https://github.com/ClusterM/wg-obfuscator/releases/tag/$WGOBF_VERSION"
+      echo "  2. wg-obfuscator -c obfuscator.conf (окно не закрывать)"
+      echo "  3. wg.conf — в приложение WireGuard"
+      echo ""
+      echo "OpenWrt: https://github.com/ClusterM/wg-obfuscator/blob/master/docs/OPENWRT.md"
+    else
+      echo "Или обфускатор Phobos из исходников (macOS, другие Linux):"
+      echo "  https://github.com/Ground-Zerro/Phobos/tree/$WGOBF_PH_COMMIT/$WGOBF_PH_SRC"
+      echo "  make, затем ./wg-obfuscator -c obfuscator.conf; wg.conf — в приложение WireGuard"
+      echo ""
+      echo "OpenWrt: готовые программы под роутеры — в bin/ того же каталога; ставятся вручную"
+      echo "  (как wg-obfuscator в https://github.com/ClusterM/wg-obfuscator/blob/master/docs/OPENWRT.md)."
+    fi
+    echo "Android без приложения Phobos: https://github.com/ClusterM/wg-obfuscator-android + WireGuard"
+    [[ "$eng" == clusterm ]] || echo "  (только для профилей без MEDIA и obfuscate-bytes — этому не подойдёт)."
     echo "iOS обфускатор не поддерживает."
   } | write_file "$dir/README.txt" 600
 }
 
-# Самостоятельный установщик клиента для Debian/Ubuntu: собирает тот же
-# коммит обфускатора, кладёт конфиги и включает автозапуск.
+# Ответы на входящие подключения клиента Linux — мимо туннеля. Туннель берёт
+# «весь интернет, кроме сервера» маршрутами в main, и ответ SSH ушёл бы в него:
+# сессия рвётся, на сервере — пропадает доступ. С адресов аплинка — своя таблица
+# с прежним шлюзом и сетями аплинка; исходящие (адрес не выбран) — в туннель.
+# Служба — после wg-quick: её правило встаёт раньше правил wg-quick для ::/0.
+_wgobf_keep_script() {
+  cat <<'EOF'
+#!/bin/bash
+# AWG Toolza: ответы на входящие подключения (SSH и др.) — прежним путём, мимо туннеля
+T=51819
+down() {
+  local f i
+  for f in -4 -6; do
+    for i in $(seq 64); do ip "$f" rule del table "$T" 2>/dev/null || break; done
+    ip "$f" route flush table "$T" 2>/dev/null || true
+  done
+}
+up() {
+  local f r dev via a
+  down
+  for f in -4 -6; do
+    r=$(ip "$f" route show table main default 2>/dev/null | head -1)
+    dev=$(awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }}' <<< "$r")
+    via=$(awk '{for (i = 1; i < NF; i++) if ($i == "via") { print $(i + 1); exit }}' <<< "$r")
+    [[ -n "$dev" ]] || continue
+    if [[ "$f" == -4 ]]; then
+      ip -4 route show table main dev "$dev" scope link 2>/dev/null | awk '{print $1}'
+    else
+      ip -6 route show table main dev "$dev" 2>/dev/null | awk '$1 != "default" && !/ via / {print $1}'
+    fi | while read -r a; do ip "$f" route replace "$a" dev "$dev" table "$T" 2>/dev/null || true; done
+    if [[ "$f" == -4 ]]; then
+      ip -4 route replace default ${via:+via "$via" onlink} dev "$dev" table "$T" 2>/dev/null || continue
+    else
+      ip -6 route replace default ${via:+via "$via"} dev "$dev" table "$T" 2>/dev/null || continue
+    fi
+    for a in $(ip "$f" -o addr show dev "$dev" scope global 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $4}'); do
+      ip "$f" rule add from "$a" table "$T" 2>/dev/null || true
+    done
+  done
+}
+case "${1:-}" in
+  up) up ;;
+  down) down ;;
+  *) echo "keep-in.sh up|down"; exit 1 ;;
+esac
+exit 0
+EOF
+}
+
+# Самостоятельный установщик клиента для Debian/Ubuntu: собирает обфускатор
+# профиля (ClusterM или форк Phobos) из закреплённого коммита, кладёт конфиги
+# и включает автозапуск. Тело — в функции: bash читает скрипт целиком до
+# запуска (и из канала: «cat … | sudo bash»), и apt не съест его остаток со stdin.
+# На сервере AWG Toolza не ставится: туннель увёл бы и его клиентов.
 _wgobf_write_installer() {
-  local name="$1" dir="$2"
+  local name="$1" dir="$2" preset="$3" eng="$4" ep
+  ep=$(wgobf_get ENDPOINT)
   {
     cat <<EOF
 #!/bin/bash
-# AWG Toolza — клиент «WG + обфускатор» ($name) для Debian/Ubuntu.
-# Установка: sudo bash install-linux.sh     Удаление: sudo bash install-linux.sh --remove
+# AWG Toolza — VPN-клиент «WG + обфускатор» ($name, $(_wgobf_preset_label "$preset")) для Debian/Ubuntu.
+# Ставится на устройство, которому нужен VPN (компьютер, ноутбук, Linux-роутер): весь его
+# интернет пойдёт через сервер $ep. Входящие подключения (SSH и др.) — прежним путём.
+# Установка: sudo bash install-linux.sh
+# Удаление:  sudo bash install-linux.sh --remove   (или sudo bash /usr/local/lib/wgobf-$name/uninstall.sh)
 set -euo pipefail
-[[ \$EUID -eq 0 ]] || { echo "Запусти от root: sudo bash \$0"; exit 1; }
-TAG="wgobf-$name"
-LIB="/usr/local/lib/\$TAG"; CONF_DIR="/etc/\$TAG"; UNIT="\$TAG-obfuscator.service"
+main() {
+[[ \$EUID -eq 0 ]] || { echo "Запусти от root: sudo bash"; exit 1; }
+TAG="wgobf-$name"; SERVER="$ep"
+LIB="/usr/local/lib/\$TAG"; CONF_DIR="/etc/\$TAG"; UNIT="\$TAG-obfuscator.service"; KEEP="\$TAG-keep.service"
 WG_IF="\$TAG"; [[ \${#WG_IF} -le 15 ]] || WG_IF="wgobf-cli"
-
-if [[ "\${1:-}" == --remove ]]; then
-  systemctl disable --now "wg-quick@\$WG_IF" "\$UNIT" 2>/dev/null || true
-  rm -rf "/etc/systemd/system/\$UNIT" "/etc/wireguard/\$WG_IF.conf" "\$LIB" "\$CONF_DIR"
+EOF
+    cat <<'EOF'
+uninstall() {
+  systemctl disable --now "wg-quick@$WG_IF" "$KEEP" "$UNIT" 2>/dev/null || true
+  rm -rf "/etc/systemd/system/$UNIT" "/etc/systemd/system/$KEEP" "/etc/wireguard/$WG_IF.conf" "$LIB" "$CONF_DIR"
   systemctl daemon-reload
-  echo "Клиент удалён"; exit 0
-fi
+  echo "Клиент $TAG удалён"
+}
+if [[ "${1:-}" == --remove ]]; then uninstall; exit 0; fi
 
+EOF
+    cat <<EOF
+if [[ -f "$SERVER_CONF" || -f "$WGOBF_WG_CONF" ]]; then
+  echo "Здесь стоит сервер AWG Toolza — клиент сюда не ставится: туннель увёл бы через"
+  echo "другой сервер весь трафик этой машины и её VPN-клиентов."
+  echo "Клиент — для устройства, которому нужен VPN: компьютер, ноутбук, Linux-роутер."
+  echo "Связать два сервера — awg2 → Туннели → Exit-ноды."
+  exit 1
+fi
 command -v apt-get >/dev/null || { echo "Нужен Debian/Ubuntu. На другой системе — см. README.txt"; exit 1; }
+echo "VPN-клиент «$name»: весь интернет этого устройства пойдёт через сервер \$SERVER."
+echo "Входящие подключения (SSH и др.) останутся прежним путём."
 need=()
 for b in wg:wireguard-tools wg-quick:wireguard-tools git:git make:make gcc:gcc; do
   command -v "\${b%%:*}" >/dev/null || need+=("\${b#*:}")
 done
-if (( \${#need[@]} )); then apt-get update -q; apt-get install -y -q \$(printf '%s\n' "\${need[@]}" | sort -u); fi
+if (( \${#need[@]} )); then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -q </dev/null
+  apt-get install -y -q \$(printf '%s\n' "\${need[@]}" | sort -u) </dev/null
+fi
 
 src=\$(mktemp -d); trap 'rm -rf "\$src"' EXIT
+EOF
+    if [[ "$eng" == clusterm ]]; then
+      cat <<EOF
+echo "Сборка wg-obfuscator $WGOBF_VERSION…"
 git -c advice.detachedHead=false clone -q --depth 1 --branch "$WGOBF_VERSION" "$WGOBF_REPO" "\$src/s"
 [[ "\$(git -C "\$src/s" rev-parse HEAD)" == "$WGOBF_COMMIT" ]] || { echo "Коммит тега $WGOBF_VERSION не совпал — сборка остановлена"; exit 1; }
-make -C "\$src/s" RELEASE=1 >/dev/null
-install -D -m 755 "\$src/s/wg-obfuscator" "\$LIB/wg-obfuscator"
+build="\$src/s"
+EOF
+    else
+      cat <<EOF
+echo "Сборка обфускатора Phobos $WGOBF_PH_VERSION…"
+git init -q "\$src/s"
+git -C "\$src/s" remote add origin "$WGOBF_PH_REPO"
+git -C "\$src/s" config core.sparseCheckout true
+printf '%s/\n!%s/bin/\n' "$WGOBF_PH_SRC" "$WGOBF_PH_SRC" > "\$src/s/.git/info/sparse-checkout"
+git -C "\$src/s" fetch -q --depth 1 --filter=blob:none origin "$WGOBF_PH_COMMIT" 2>/dev/null \\
+  || git -C "\$src/s" fetch -q --depth 1 origin "$WGOBF_PH_COMMIT"
+git -C "\$src/s" -c advice.detachedHead=false checkout -q FETCH_HEAD
+[[ "\$(git -C "\$src/s" rev-parse HEAD)" == "$WGOBF_PH_COMMIT" ]] || { echo "Коммит Phobos не совпал — сборка остановлена"; exit 1; }
+build="\$src/s/$WGOBF_PH_SRC"
+EOF
+    fi
+    cat <<EOF
+make -C "\$build" RELEASE=1 >/dev/null
+systemctl stop "\$UNIT" 2>/dev/null || true
+install -D -m 755 "\$build/wg-obfuscator" "\$LIB/wg-obfuscator"
 
 mkdir -p "\$CONF_DIR" /etc/wireguard; chmod 700 "\$CONF_DIR" /etc/wireguard
 cat > "\$CONF_DIR/obfuscator.conf" <<'OBF_EOF'
@@ -9467,39 +10808,67 @@ EOF
     echo "OBF_EOF"
     echo "cat > \"/etc/wireguard/\$WG_IF.conf\" <<'WG_EOF'"
     cat "$dir/wg.conf"
-    cat <<EOF
-WG_EOF
-chmod 600 "\$CONF_DIR/obfuscator.conf" "/etc/wireguard/\$WG_IF.conf"
-# DNS в wg-quick требует resolvconf; ::/0 — включённого IPv6
-command -v resolvconf >/dev/null || { sed -i '/^DNS = /d' "/etc/wireguard/\$WG_IF.conf"; echo "resolvconf нет — DNS остаётся системный"; }
-if [[ "\$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo 1)" == 1 ]]; then
-  sed -i 's#, ::/0##' "/etc/wireguard/\$WG_IF.conf"
+    echo "WG_EOF"
+    echo "cat > \"\$LIB/keep-in.sh\" <<'KEEP_EOF'"
+    _wgobf_keep_script
+    echo "KEEP_EOF"
+    cat <<'EOF'
+chmod 755 "$LIB/keep-in.sh"
+{ echo '#!/bin/bash'; declare -p TAG LIB CONF_DIR UNIT KEEP WG_IF; declare -f uninstall; echo uninstall; } > "$LIB/uninstall.sh"
+chmod 700 "$LIB/uninstall.sh"
+chmod 600 "$CONF_DIR/obfuscator.conf" "/etc/wireguard/$WG_IF.conf"
+# DNS в wg-quick требует resolvconf; IPv6 (::/0 и адрес клиента) — включённого IPv6
+command -v resolvconf >/dev/null || { sed -i '/^DNS = /d' "/etc/wireguard/$WG_IF.conf"; echo "resolvconf нет — DNS остаётся системный"; }
+if [[ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo 1)" == 1 ]]; then
+  sed -i -e 's#, ::/0##' -e 's#^\(Address = [^,]*\),.*#\1#' "/etc/wireguard/$WG_IF.conf"
 fi
 
-cat > "/etc/systemd/system/\$UNIT" <<UNIT_EOF
+cat > "/etc/systemd/system/$UNIT" <<UNIT_EOF
 [Unit]
-Description=wg-obfuscator (клиент \$TAG)
+Description=wg-obfuscator (клиент $TAG)
 After=network-online.target
 Wants=network-online.target
-Before=wg-quick@\$WG_IF.service
+Before=wg-quick@$WG_IF.service
 
 [Service]
-ExecStart=\$LIB/wg-obfuscator -c \$CONF_DIR/obfuscator.conf
+ExecStart=$LIB/wg-obfuscator -c $CONF_DIR/obfuscator.conf
 Restart=always
 RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
 UNIT_EOF
+# Ответы на входящие (SSH) — мимо туннеля: стартует сразу за wg-quick, гаснет с ним
+cat > "/etc/systemd/system/$KEEP" <<UNIT_EOF
+[Unit]
+Description=Входящие подключения мимо туннеля $WG_IF
+After=wg-quick@$WG_IF.service
+PartOf=wg-quick@$WG_IF.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$LIB/keep-in.sh up
+ExecStop=$LIB/keep-in.sh down
+
+[Install]
+WantedBy=wg-quick@$WG_IF.service
+UNIT_EOF
 systemctl daemon-reload
-systemctl enable --now "\$UNIT"
-systemctl enable "wg-quick@\$WG_IF"
-if ! systemctl restart "wg-quick@\$WG_IF"; then
-  echo "WireGuard не поднялся: journalctl -u wg-quick@\$WG_IF -n 20"
+systemctl enable "$UNIT" "$KEEP" >/dev/null 2>&1
+systemctl restart "$UNIT"
+systemctl enable "wg-quick@$WG_IF" >/dev/null 2>&1
+if ! systemctl restart "wg-quick@$WG_IF"; then
+  echo "WireGuard не поднялся: journalctl -u wg-quick@$WG_IF -n 20"
   echo "Частая причина («File exists») — на устройстве уже поднят другой VPN на весь трафик."
   exit 1
 fi
-echo "Готово. Проверка: wg show \$WG_IF (строка latest handshake)"
+systemctl is-active -q "$KEEP" || systemctl restart "$KEEP" \
+  || echo "Внимание: входящие подключения (SSH) могут не работать — journalctl -u $KEEP"
+echo "Готово: интернет этого устройства идёт через $SERVER. Проверка: wg show $WG_IF (строка latest handshake)"
+echo "Выключить: systemctl stop wg-quick@$WG_IF · удалить: bash $LIB/uninstall.sh"
+}
+main "$@"
 EOF
   } | write_file "$dir/install-linux.sh" 700
 }
@@ -9507,10 +10876,9 @@ EOF
 wgobf_show_bundle() {
   local name="$1" dir="$WGOBF_CLIENTS/$1"
   [[ -f "$dir/wg.conf" ]] || { err "Комплект $name не найден ($dir)"; return 1; }
-  # Комплекты старых версий — без файлов Phobos/Keenetic
-  [[ -f "$dir/phobos-link.txt" && -f "$dir/keenetic.txt" ]] || wgobf_write_bundle "$name"
+  wgobf_bundle_fresh "$name" || return 1
   echo ""
-  hdr "Клиент $name — $dir"
+  hdr "Клиент $name — $dir ($(_wgobf_preset_label "$(wgobf_client_preset "$name")"))"
   echo -e "${Y}# obfuscator.conf${N}"; cat "$dir/obfuscator.conf"
   echo -e "${Y}# wg.conf${N}"; cat "$dir/wg.conf"
   if [[ -f "$dir/wg-direct.conf" ]]; then
@@ -9519,6 +10887,7 @@ wgobf_show_bundle() {
   fi
   echo -e "${Y}# Keenetic, AWG Manager → «Phobos» (одной вставкой):${N}"
   cat "$dir/phobos-link.txt"
+  echo -e "  ${D}Ссылка установки для AWG Manager (одноразовая) — в боте и панели${N}"
   echo -e "  ${D}Вкладка «ClusterM» и подробности — $dir/keenetic.txt${N}"
   info "Linux: install-linux.sh на устройство и sudo bash install-linux.sh"
   info "Забрать папку: scp -r root@$(wgobf_get ENDPOINT):$dir ."
@@ -9542,9 +10911,20 @@ _wgobf_route_file() {  # warp|xray|exits → список
   esac
 }
 
-wgobf_client_ip() {  # ИМЯ → адрес без /32
-  awk -v t="# client=$1" '$0 == t {f = 1; next} f && /^AllowedIPs = / {sub(/\/32$/, "", $3); print $3; exit}' \
-    "$WGOBF_WG_CONF" 2>/dev/null
+wgobf_client_ip() {  # ИМЯ → IPv4 без /32 (с IPv6 в строке AllowedIPs — через запятую)
+  local a
+  a=$(_wgobf_peer_allowed "$1")
+  a="${a%%,*}"; a="${a%%[[:space:]]*}"
+  echo "${a%/32}"
+}
+
+wgobf_client_ip6() {  # ИМЯ → IPv6 без /128, если есть
+  local a
+  a=$(_wgobf_peer_allowed "$1")
+  [[ "$a" == *,* ]] || return 0
+  a="${a#*,}"; a="${a//[[:space:]]/}"; a="${a%%,*}"
+  [[ "$a" == *:* ]] && echo "${a%/128}"
+  return 0
 }
 
 wgobf_route_of() {  # адрес → маршрут
@@ -9641,6 +11021,8 @@ _wgobf_route_refresh() {  # прежние _xray_outs и список exit-но�
         || exits_peer_rule "$line" "$up" 2>/dev/null
     done < "$EXITS_PEERS.wgobf"
   fi
+  # IPv6 в туннеле: клиентам в туннелях — отказ по IPv6, остальным — снят
+  if wgobf_installed && ip link show "$WGOBF_IF" &>/dev/null; then wgobf_fw6_routes; fi
   return 0
 }
 
@@ -9669,7 +11051,7 @@ wgobf_route_set() {
     || { err "Выход: direct | warp | xray[:выход] | exits[:нода]"; return 1; }
   why=$(_wgobf_route_why "$r") || { err "$why"; return 1; }
   if [[ "$who" != all ]]; then
-    wgobf_clients | grep -qxF "$who" || { err "Клиента $who нет"; return 1; }
+    grep -qxF -- "$who" <<< "$(wgobf_clients)" || { err "Клиента $who нет"; return 1; }
     ip=$(wgobf_client_ip "$who")
     valid_ip "$ip" || { err "У клиента $who нет адреса"; return 1; }
   fi
@@ -9736,35 +11118,68 @@ wgobf_route_menu() {
       *) who="${names[$((c - 1))]}" ;;
     esac
     _wgobf_route_pick || continue
-    wgobf_route_set "$who" "$CHOSEN" || true
+    wgobf_route_set "$who" "$CHOSEN" && _wgobf_route_offer_on "$CHOSEN"
   done
 }
 
+# Туннель выбранного выхода настроен, но выключен — включить сразу. Одновременно
+# работает один туннель: другой — с подтверждением выключается
+_wgobf_route_offer_on() {  # маршрут
+  local k="${1%%:*}" name c m=""
+  case "$k" in
+    warp) warp_configured && ! warp_is_up || return 0; name=WARP ;;
+    xray) xray_installed && ! xray_is_up || return 0; name=Xray ;;
+    exits) [[ -n "$(exits_nodes)" ]] && ! exits_is_up || return 0; name="exit-ноды"
+      m=$(exits_state_get mode); [[ "$m" == peers ]] || m=all ;;
+    *) return 0 ;;
+  esac
+  [[ "$m" == all ]] && info "Режим exit-нод «все клиенты»: через них пойдут и клиенты AWG"
+  c=$(tunnel_conflict "$k")
+  if [[ -n "$c" ]]; then
+    ask_yes "  Сейчас работает $c, а одновременно — один туннель. Выключить и включить $name? [y/N]: " n || return 0
+    if [[ "$k" != warp ]] && warp_is_up; then warp_down; fi
+    if [[ "$k" != xray ]] && xray_is_up; then xray_down; fi
+    if t2s_is_up; then t2s_down; fi
+    if [[ "$k" != exits ]] && exits_is_up; then exits_down; fi
+  else
+    ask_yes "  $name выключен — включить сейчас? [Y/n]: " y || return 0
+  fi
+  case "$k" in warp) warp_up ;; xray) xray_up ;; exits) exits_up "$m" ;; esac || true
+}
+
 # ── Клиенты ───────────────────────────────────────────────
-wgobf_add_client() {
-  local name="$1" base i ip="" priv pub psk bak r xo ex
+wgobf_add_client() {  # имя [профиль] (без профиля — профиль новых клиентов)
+  local name="$1" preset="${2:-}" base i ip="" allowed priv pub psk bak r xo ex
   [[ "$name" =~ ^[A-Za-z0-9_-]{1,32}$ ]] || { err "Имя: латиница, цифры, _ и -, до 32 символов"; return 1; }
   # «all» в wgobf route — все клиенты и выход по умолчанию: клиенту с таким именем выход не задать
   [[ "$name" != all ]] || { err "Имя all занято: так в команде выхода зовутся все клиенты"; return 1; }
-  wgobf_clients | grep -qxF "$name" && { err "Клиент $name уже есть"; return 1; }
+  grep -qxF -- "$name" <<< "$(wgobf_clients)" && { err "Клиент $name уже есть"; return 1; }
+  [[ -n "$preset" ]] || preset=$(wgobf_default_preset)
+  wgobf_preset_exists "$preset" || { err "Профиля $preset нет"; return 1; }
   base=$(wgobf_get NET); base="${base%.*}"
+  # С IPv6 в строке AllowedIPs после адреса — запятая и адрес IPv6
   for i in $(seq 2 254); do
-    grep -qE "^AllowedIPs = ${base//./\\.}\.$i/32$" "$WGOBF_WG_CONF" || { ip="$base.$i"; break; }
+    grep -qE "^AllowedIPs[[:space:]]*=[[:space:]]*${base//./\\.}\.$i/32([[:space:]]*,.*)?[[:space:]]*$" "$WGOBF_WG_CONF" \
+      || { ip="$base.$i"; break; }
   done
   [[ -n "$ip" ]] || { err "В подсети $(wgobf_get NET) нет свободных адресов"; return 1; }
+  allowed="$ip/32"
+  [[ "$(wgobf_get IPV6)" == 1 ]] && r=$(wgobf_v6_of "$ip") && allowed+=", $r/128"
   priv=$(wg genkey); pub=$(wg pubkey <<< "$priv"); psk=$(wg genpsk)
   mktmp bak || return 1
   cp -a "$WGOBF_WG_CONF" "$bak"
-  printf '\n[Peer]\n# client=%s\nPublicKey = %s\nPresharedKey = %s\nAllowedIPs = %s/32\n' \
-    "$name" "$pub" "$psk" "$ip" >> "$WGOBF_WG_CONF"
+  printf '\n[Peer]\n# client=%s\nPublicKey = %s\nPresharedKey = %s\nAllowedIPs = %s\n' \
+    "$name" "$pub" "$psk" "$allowed" >> "$WGOBF_WG_CONF"
   if ! _wgobf_sync; then
     cp -a "$bak" "$WGOBF_WG_CONF"
     err "Клиент не применился — конфиг возвращён"
     return 1
   fi
-  wgobf_write_bundle "$name" "$priv" "$ip/32" "$psk" || return 1
-  ok "Клиент $name: $ip"
-  log_info "wgobf: добавлен клиент $name ($ip)"
+  # Профиль — до комплекта: комплект собирается под него
+  if [[ "$preset" == main ]]; then wgobf_unset "C_$name"; else wgobf_set "C_$name" "$preset"; fi
+  wgobf_write_bundle "$name" "$priv" "$psk" || return 1
+  ok "Клиент $name: $ip$([[ "$preset" == main ]] || echo ", профиль $preset")"
+  log_info "wgobf: добавлен клиент $name ($ip, профиль $preset)"
   # Выход для новых — как у всех: выхода Xray или ноды уже нет — общий выход
   # туннеля (как у прежних клиентов), туннель не настроен — напрямую
   r=$(wgobf_get ROUTE)
@@ -9781,7 +11196,7 @@ wgobf_add_client() {
 
 wgobf_delete_client() {
   local name="$1" bak ip xo ex
-  wgobf_clients | grep -qxF "$name" || { err "Клиента $name нет"; return 1; }
+  grep -qxF -- "$name" <<< "$(wgobf_clients)" || { err "Клиента $name нет"; return 1; }
   ip=$(wgobf_client_ip "$name")
   mktmp bak || return 1
   cp -a "$WGOBF_WG_CONF" "$bak"
@@ -9797,6 +11212,7 @@ wgobf_delete_client() {
     return 1
   fi
   rm -rf "${WGOBF_CLIENTS:?}/$name"
+  wgobf_unset "C_$name"
   # Его адрес — из списков туннелей и правил: новый клиент на том же адресе
   # иначе унаследовал бы чужой выход
   if valid_ip "$ip"; then
@@ -9808,19 +11224,22 @@ wgobf_delete_client() {
 }
 
 # Имя — только комментарий над пиром: ключи, адрес и выход не меняются, wgobf0
-# не перезапускается. Комплект переезжает в каталог с новым именем.
+# не перезапускается. Комплект и профиль переезжают к новому имени.
 wgobf_rename_client() {  # старое новое
-  local old="$1" new="$2" bak
-  wgobf_clients | grep -qxF "$old" || { err "Клиента $old нет"; return 1; }
+  local old="$1" new="$2" bak p
+  grep -qxF -- "$old" <<< "$(wgobf_clients)" || { err "Клиента $old нет"; return 1; }
   [[ "$new" =~ ^[A-Za-z0-9_-]{1,32}$ ]] || { err "Имя: латиница, цифры, _ и -, до 32 символов"; return 1; }
   [[ "$new" != all ]] || { err "Имя all занято: так в команде выхода зовутся все клиенты"; return 1; }
   [[ "$new" == "$old" ]] && return 0
-  wgobf_clients | grep -qxF "$new" && { err "Клиент $new уже есть"; return 1; }
+  grep -qxF -- "$new" <<< "$(wgobf_clients)" && { err "Клиент $new уже есть"; return 1; }
   [[ -e "$WGOBF_CLIENTS/$new" ]] && { err "Каталог $WGOBF_CLIENTS/$new уже есть"; return 1; }
   mktmp bak || return 1
   cp -a "$WGOBF_WG_CONF" "$bak"
   awk -v o="# client=$old" -v n="# client=$new" '$0 == o {print n; next} {print}' "$bak" \
     | write_file "$WGOBF_WG_CONF" 600 || { cp -a "$bak" "$WGOBF_WG_CONF"; return 1; }
+  p=$(wgobf_get "C_$old")
+  wgobf_unset "C_$old"; wgobf_unset "C_$new"
+  [[ -n "$p" ]] && wgobf_set "C_$new" "$p"
   if [[ -d "$WGOBF_CLIENTS/$old" ]]; then
     mv "$WGOBF_CLIENTS/$old" "$WGOBF_CLIENTS/$new" \
       && wgobf_write_bundle "$new" || warn "Комплект $new не пересобран — «Комплект клиента» соберёт его заново"
@@ -9830,18 +11249,18 @@ wgobf_rename_client() {  # старое новое
 }
 
 wgobf_list_clients() {
-  local names=() dump now i name pub ip hs
+  local names=() dump now i name pub ip hs p
   mapfile -t names < <(wgobf_clients)
   (( ${#names[@]} )) || { info "Клиентов нет"; return 1; }
   dump=$(wg show "$WGOBF_IF" dump 2>/dev/null | tail -n +2 || true)
   now=$(date +%s)
   for i in "${!names[@]}"; do
     name="${names[$i]}"
-    pub=$(awk -v t="# client=$name" '$0 == t {f = 1; next} f && /^PublicKey = / {print $3; exit}' "$WGOBF_WG_CONF")
-    ip=$(awk -v t="# client=$name" '$0 == t {f = 1; next} f && /^AllowedIPs = / {print $3; exit}' "$WGOBF_WG_CONF")
+    pub=$(wgobf_client_pub "$name"); ip=$(wgobf_client_ip "$name")
     hs=$(awk -v k="$pub" '$1 == k {print $5; exit}' <<< "$dump")
     if [[ "$hs" =~ ^[0-9]+$ ]] && (( hs > 0 )); then hs="$(fmt_duration $((now - hs))) назад"; else hs="—"; fi
-    echo -e "  ${C}$((i + 1)))${N} $name ${D}${ip%/32}${N}  рукопожатие: $hs"
+    p=$(wgobf_client_preset "$name"); [[ "$p" == main ]] && p="" || p="  профиль $p"
+    echo -e "  ${C}$((i + 1)))${N} $name ${D}$ip${N}  рукопожатие: $hs${D}$p${N}"
   done
 }
 
@@ -9854,32 +11273,287 @@ _wgobf_pick_client() {  # → CHOSEN
   CHOSEN="${names[$((c - 1))]}"
 }
 
-_wgobf_regen_bundles() {  # → число перевыпущенных
+_wgobf_regen_bundles() {  # [профиль — только его клиенты] → число перевыпущенных
   local n=0 name
   while IFS= read -r name; do
-    [[ -n "$name" ]] && wgobf_write_bundle "$name" && n=$((n + 1))
+    [[ -n "$name" ]] || continue
+    [[ -z "${1:-}" || "$(wgobf_client_preset "$name")" == "$1" ]] || continue
+    # Сообщения — в stderr: stdout этой функции — число (её зовут через $(...))
+    wgobf_write_bundle "$name" >&2 && n=$((n + 1))
   done < <(wgobf_clients)
   echo "$n"
 }
 
-# Ключ обфускатора общий для сервера и всех клиентов: после смены ВСЕ
-# отключаются, пока не получат новый комплект. Ключи WireGuard не меняются.
-wgobf_rotate_key() {
-  local old new n
-  old=$(wgobf_get KEY); new=$(py rand-key 32)
+# Клиенты профиля
+_wgobf_preset_clients() {  # профиль
+  local name
+  while IFS= read -r name; do
+    [[ -n "$name" && "$(wgobf_client_preset "$name")" == "$1" ]] && echo "$name"
+  done < <(wgobf_clients)
+  return 0
+}
+
+# Ключ обфускатора — общий для профиля: после смены его клиенты отключаются,
+# пока не получат новый комплект. Ключи WireGuard не меняются.
+wgobf_rotate_key() {  # [профиль]
+  local p="${1:-main}" old new n
+  wgobf_preset_exists "$p" || { err "Профиля $p нет"; return 1; }
+  new=$(py rand-key 32)
+  _wgobf_preset "$p"; old="$PP_KEY"
   [[ -n "$new" && "$new" != "$old" ]] || { err "Не удалось сгенерировать ключ"; return 1; }
-  wgobf_set KEY "$new"
-  _wgobf_write_service_files
-  if ! systemctl restart "$WGOBF_UNIT" 2>/dev/null; then
-    wgobf_set KEY "$old"; _wgobf_write_service_files
-    systemctl restart "$WGOBF_UNIT" &>/dev/null || true
+  _wgobf_preset_put "$p" key "$new"
+  if ! _wgobf_write_service_files || ! _wgobf_preset_start "$p"; then
+    _wgobf_preset_put "$p" key "$old"; _wgobf_write_service_files
+    _wgobf_preset_start "$p" &>/dev/null || true
     err "Обфускатор не перезапустился — ключ оставлен прежним"
     return 1
   fi
+  n=$(_wgobf_regen_bundles "$p")
+  ok "Ключ $([[ "$p" == main ]] && echo обфускатора || echo "профиля $p") заменён, комплекты перевыпущены: $n"
+  warn "Старые конфиги клиентов $([[ "$p" == main ]] && echo "основного профиля" || echo "профиля $p") больше не работают — раздай новые"
+  log_info "wgobf: ключ обфускатора заменён (профиль $p)"
+}
+
+# ── Профили обфускации: изменение ─────────────────────────
+# Записать одно поле профиля: port key mask obfb dummy idle
+_wgobf_preset_put() {  # профиль поле значение
+  local p="$1" f="$2" v="$3"
+  if [[ "$p" == main ]]; then
+    case "$f" in
+      port) wgobf_set PORT "$v" ;; key) wgobf_set KEY "$v" ;; mask) wgobf_set MASKING "$v" ;;
+      dummy) wgobf_set DUMMY "$v" ;; idle) wgobf_set IDLE "$v" ;; obfb) ;;
+    esac
+    return 0
+  fi
+  _wgobf_preset "$p" || return 1
+  case "$f" in
+    port) PP_PORT="$v" ;; key) PP_KEY="$v" ;; mask) PP_MASK="$v" ;;
+    obfb) PP_OBFB="$v" ;; dummy) PP_DUMMY="$v" ;; idle) PP_IDLE="$v" ;;
+  esac
+  wgobf_set "P_$p" "$PP_PORT|$PP_KEY|$PP_MASK|$PP_OBFB|$PP_DUMMY|$PP_IDLE"
+}
+
+# Разбор ключ=значение профиля → OPT_PORT OPT_MASK OPT_OBFB OPT_DUMMY OPT_IDLE (пусто — не задано)
+_wgobf_preset_opts() {
+  local kv k v
+  OPT_PORT="" OPT_MASK="" OPT_OBFB="" OPT_DUMMY="" OPT_IDLE=""
+  for kv in "$@"; do
+    k="${kv%%=*}"; v="${kv#*=}"
+    [[ "$kv" == *=* ]] || { err "Параметр — ключ=значение: $kv"; return 1; }
+    case "$k" in
+      port) OPT_PORT="$v" ;; masking) OPT_MASK="${v^^}" ;; obfb|obfuscate-bytes) OPT_OBFB="$v" ;;
+      dummy|max-dummy) OPT_DUMMY="$v" ;; idle|idle-timeout) OPT_IDLE="$v" ;;
+      *) err "Неизвестный параметр: $k (port, masking, obfb, dummy, idle)"; return 1 ;;
+    esac
+  done
+}
+
+# Новый профиль: имя [port=] [masking=STUN|NONE|MEDIA] [obfb=0|4-1500] [dummy=0-1024] [idle=10-86400]
+wgobf_preset_add() {
+  local name="${1:-}" n port mask obfb dummy idle key why
+  shift || true
+  wgobf_installed || { err "WG + обфускатор не установлен"; return 1; }
+  [[ "$name" =~ $WGOBF_PRESET_RE ]] || { err "Имя профиля: латиница, цифры и _, до 16 символов"; return 1; }
+  [[ "$name" != main && "$name" != all ]] || { err "Имя $name занято"; return 1; }
+  [[ -z "$(wgobf_get "P_$name")" ]] || { err "Профиль $name уже есть"; return 1; }
+  n=$(wgobf_presets | grep -c . || true)
+  (( n < WGOBF_PRESETS_MAX )) || { err "Профилей уже $n — больше нельзя"; return 1; }
+  _wgobf_preset_opts "$@" || return 1
+  mask="${OPT_MASK:-MEDIA}"; obfb="${OPT_OBFB:-0}"; dummy="${OPT_DUMMY:-4}"; idle="${OPT_IDLE:-300}"
+  if [[ -n "$OPT_PORT" ]]; then
+    awg_port_ok "$OPT_PORT" || { err "Порт — 443 или 1024-65535"; return 1; }
+    udp_port_busy "$OPT_PORT" && { err "UDP $OPT_PORT занят (сокет, AWG, каскад или обфускатор)"; return 1; }
+    port="$OPT_PORT"
+  else
+    port=$(random_free_udp_port) || { err "Нет свободного порта"; return 1; }
+  fi
+  key=$(py rand-key 32)
+  why=$(_wgobf_preset_ok "$port" "$key" "$mask" "$obfb" "$dummy" "$idle") || { err "$why"; return 1; }
+  if [[ "$(_wgobf_engine "$mask" "$obfb")" == phobos ]]; then
+    _wgobf_ph_prepare || { err "Обфускатор Phobos не собрался — профиль не создан"; return 1; }
+  fi
+  wgobf_set "P_$name" "$port|$key|$mask|$obfb|$dummy|$idle"
+  if ! _wgobf_write_service_files || ! _wgobf_preset_start "$name"; then
+    wgobf_unset "P_$name"
+    _wgobf_write_service_files || true
+    err "Профиль $name не запустился — не создан"
+    return 1
+  fi
+  ufw_open "$port/udp" "$(_wgobf_preset_tag "$name")"
+  _wgobf_preset "$name"
+  ok "Профиль $name: порт $port/udp, маскировка $mask$( (( PP_EOBFB )) && echo ", obfuscate-bytes $PP_EOBFB")"
+  info "Клиенту профиль — в его карточке; профиль для новых клиентов — в настройках профилей"
+  log_info "wgobf: профиль $name (порт $port, $mask, obfb $obfb)"
+}
+
+# Настройки профиля: имя masking= obfb= dummy= idle= (main — основной: STUN|NONE, без obfuscate-bytes)
+wgobf_preset_set() {
+  local p="${1:-}" mask obfb dummy idle old_line old_conf new_conf why n chg breaking=0
+  shift || true
+  wgobf_installed || { err "WG + обфускатор не установлен"; return 1; }
+  wgobf_preset_exists "$p" || { err "Профиля $p нет"; return 1; }
+  _wgobf_preset_opts "$@" || return 1
+  [[ -z "$OPT_PORT" ]] || { err "Порт профиля не меняется — создай новый профиль"; return 1; }
+  _wgobf_preset "$p"
+  mask="${OPT_MASK:-$PP_MASK}"; obfb="${OPT_OBFB:-$PP_OBFB}"; dummy="${OPT_DUMMY:-$PP_DUMMY}"; idle="${OPT_IDLE:-$PP_IDLE}"
+  if [[ "$p" == main ]]; then
+    [[ "$mask" =~ ^(STUN|NONE)$ ]] || { err "Основной профиль: маскировка STUN | NONE (MEDIA — в отдельном профиле)"; return 1; }
+    [[ "$obfb" == 0 ]] || { err "Основной профиль — без obfuscate-bytes (их понимает только отдельный профиль)"; return 1; }
+  fi
+  why=$(_wgobf_opts_ok "$mask" "$obfb" "$dummy" "$idle") || { err "$why"; return 1; }
+  if [[ "$(_wgobf_engine "$mask" "$obfb")" == phobos ]]; then
+    _wgobf_ph_prepare || { err "Обфускатор Phobos не собрался — настройки не изменены"; return 1; }
+  fi
+  old_conf=$(_wgobf_server_section "$p")
+  if [[ "$p" == main ]]; then
+    old_line="$PP_MASK|$PP_DUMMY|$PP_IDLE"
+    wgobf_set MASKING "$mask"; wgobf_set DUMMY "$dummy"; wgobf_set IDLE "$idle"
+  else
+    old_line=$(wgobf_get "P_$p")
+    wgobf_set "P_$p" "$PP_PORT|$PP_KEY|$mask|$obfb|$dummy|$idle"
+  fi
+  new_conf=$(_wgobf_server_section "$p")
+  # Серверу менять нечего (маскировка основного — у клиентов) — без перезапуска
+  if [[ "$new_conf" != "$old_conf" ]]; then
+    # masking и obfuscate-bytes сервера — общие с клиентами: прежние комплекты ломаются
+    [[ "$(grep -E '^(masking|obfuscate-bytes) ' <<< "$new_conf")" == "$(grep -E '^(masking|obfuscate-bytes) ' <<< "$old_conf")" ]] \
+      || breaking=1
+    if ! _wgobf_write_service_files || ! _wgobf_preset_start "$p"; then
+      if [[ "$p" == main ]]; then
+        IFS='|' read -r mask dummy idle <<< "$old_line"
+        wgobf_set MASKING "$mask"; wgobf_set DUMMY "$dummy"; wgobf_set IDLE "$idle"
+      else
+        wgobf_set "P_$p" "$old_line"
+      fi
+      _wgobf_write_service_files; _wgobf_preset_start "$p" &>/dev/null || true
+      err "Обфускатор не перезапустился — настройки возвращены"
+      return 1
+    fi
+  fi
+  n=$(_wgobf_regen_bundles "$p")
+  chg=""
+  [[ -n "$OPT_MASK" ]] && chg+=", маскировка $mask"
+  [[ -n "$OPT_OBFB" ]] && chg+=", obfuscate-bytes $obfb"
+  [[ -n "$OPT_DUMMY" ]] && chg+=", max-dummy $dummy"
+  [[ -n "$OPT_IDLE" ]] && chg+=", idle-timeout $idle"
+  ok "$(_wgobf_preset_label "$p"): ${chg#, }${chg:+; }комплекты перевыпущены: $n"
+  if (( breaking )); then warn "Старые комплекты клиентов профиля больше не работают — раздай новые"
+  else info "Старые комплекты продолжат работать"; fi
+  log_info "wgobf: профиль $p: $*"
+}
+
+wgobf_preset_del() {  # профиль
+  local p="${1:-}" moved=() c
+  wgobf_installed || { err "WG + обфускатор не установлен"; return 1; }
+  [[ "$p" != main ]] || { err "Основной профиль не удаляется"; return 1; }
+  [[ "$p" =~ $WGOBF_PRESET_RE && -n "$(wgobf_get "P_$p")" ]] || { err "Профиля $p нет"; return 1; }
+  mapfile -t moved < <(_wgobf_preset_clients "$p")
+  wgobf_unset "P_$p"
+  for c in "${moved[@]}"; do wgobf_unset "C_$c"; done
+  [[ "$(wgobf_get DEFP)" == "$p" ]] && wgobf_unset DEFP
+  _wgobf_preset_drop_unit "$p"
+  ufw_delete_comment "$(_wgobf_preset_tag "$p")"
+  for c in "${moved[@]}"; do wgobf_write_bundle "$c" || true; done
+  ok "Профиль $p удалён$( (( ${#moved[@]} )) && echo "; его клиенты (${#moved[@]}) — на основном, комплекты перевыпущены")"
+  (( ${#moved[@]} )) && warn "Старые комплекты этих клиентов больше не работают — раздай новые: ${moved[*]}"
+  log_info "wgobf: профиль $p удалён"
+  return 0
+}
+
+wgobf_preset_default() {  # профиль новых клиентов
+  wgobf_installed || { err "WG + обфускатор не установлен"; return 1; }
+  wgobf_preset_exists "${1:-}" || { err "Профиля ${1:-} нет"; return 1; }
+  if [[ "$1" == main ]]; then wgobf_unset DEFP; else wgobf_set DEFP "$1"; fi
+  ok "Новые клиенты: $(_wgobf_preset_label "$1")"
+}
+
+# Профиль комплекта клиента. Сервер пускает через любой профиль — старый
+# комплект работает, пока жив его профиль.
+wgobf_assign() {  # клиент профиль
+  local name="${1:-}" p="${2:-}"
+  wgobf_installed || { err "WG + обфускатор не установлен"; return 1; }
+  grep -qxF -- "$name" <<< "$(wgobf_clients)" || { err "Клиента $name нет"; return 1; }
+  wgobf_preset_exists "$p" || { err "Профиля $p нет"; return 1; }
+  if [[ "$p" == main ]]; then wgobf_unset "C_$name"; else wgobf_set "C_$name" "$p"; fi
+  wgobf_write_bundle "$name" || return 1
+  ok "Клиент $name: $(_wgobf_preset_label "$p"), комплект перевыпущен"
+  info "Прежний комплект тоже работает, пока есть его профиль"
+  log_info "wgobf: клиент $name → профиль $p"
+}
+
+# ── IPv6 в туннеле ────────────────────────────────────────
+# Можно ли включить: почему нет — в stdout
+wgobf_ipv6_why() {
+  if rublock_on 2>/dev/null; then
+    echo "Включено «РФ мимо VPN» — оно работает только для IPv4, по IPv6 клиенты ходили бы в сети России через сервер. Сначала выключи его"
+    return 1
+  fi
+  [[ -n "$(ip -6 route show default 2>/dev/null)" ]] || { echo "У сервера нет IPv6 — нет маршрута IPv6 по умолчанию"; return 1; }
+  command -v ip6tables &>/dev/null && ip6tables -t nat -S POSTROUTING &>/dev/null \
+    || { echo "Нет ip6tables с таблицей nat — NAT для IPv6 не поставить"; return 1; }
+  return 0
+}
+
+# Случайная частная сеть IPv6 (ULA, RFC 4193): fdXX:XXXX:XXXX:XXXX::/64
+_wgobf_new_net6() {
+  local h
+  h=$(od -An -N7 -tx1 /dev/urandom | tr -d ' \n')
+  [[ "$h" =~ ^[0-9a-f]{14}$ ]] || return 1
+  printf 'fd%s:%s:%s:%s::/64\n' "${h:0:2}" "${h:2:4}" "${h:6:4}" "${h:10:4}"
+}
+
+# Адреса IPv6 в wgobf0.conf: добавить (сервер ::1/64, пир ::<номер>/128) или снять
+_wgobf_conf_v6() {  # on ПРЕФИКС | off  → stdout
+  if [[ "$1" == on ]]; then
+    awk -v p6="$2" '
+      /^[ \t]*\[/ { sec = tolower($0) }
+      sec ~ /interface/ && /^Address[ \t]*=/ && $0 !~ /:/ { $0 = $0 ", " p6 "1/64" }
+      sec ~ /peer/ && /^AllowedIPs[ \t]*=/ && $0 !~ /:/ && match($0, /\.[0-9]+\/32/) {
+        $0 = $0 ", " p6 sprintf("%x", substr($0, RSTART + 1, RLENGTH - 4) + 0) "/128" }
+      { print }' "$WGOBF_WG_CONF"
+  else
+    awk '/^(Address|AllowedIPs)[ \t]*=/ { gsub(/,[ \t]*[0-9a-fA-F]*:[0-9a-fA-F:]*\/[0-9]+/, "") } { print }' "$WGOBF_WG_CONF"
+  fi
+}
+
+wgobf_ipv6() {  # on|off
+  local want="${1:-}" net6 bak why n
+  wgobf_installed || { err "WG + обфускатор не установлен"; return 1; }
+  [[ "$want" =~ ^(on|off)$ ]] || { err "IPv6: on | off"; return 1; }
+  if [[ "$want" == on ]]; then
+    why=$(wgobf_ipv6_why) || { err "$why"; return 1; }
+    net6=$(wgobf_get NET6)
+    [[ "$net6" =~ ^fd[0-9a-f]{2}(:[0-9a-f]{1,4}){3}::/64$ ]] || net6=$(_wgobf_new_net6) || { err "Не удалось выбрать сеть IPv6"; return 1; }
+  fi
+  mktmp bak || return 1
+  cp -a "$WGOBF_WG_CONF" "$bak"
+  _wgobf_conf_v6 off | write_file "$WGOBF_WG_CONF.v6" 600 && mv -f "$WGOBF_WG_CONF.v6" "$WGOBF_WG_CONF" || return 1
+  if [[ "$want" == on ]]; then
+    _wgobf_conf_v6 on "${net6%/64}" | write_file "$WGOBF_WG_CONF.v6" 600 && mv -f "$WGOBF_WG_CONF.v6" "$WGOBF_WG_CONF" || return 1
+    wgobf_set NET6 "$net6"; wgobf_set IPV6 1
+  else
+    wgobf_unset IPV6
+  fi
+  # Адрес wgobf0 и правила — перезапуском wg-quick (как при загрузке): клиенты
+  # на несколько секунд теряют связь и переподключаются сами
+  if ! systemctl restart "wg-quick@$WGOBF_IF" &>/dev/null || ! ip link show "$WGOBF_IF" &>/dev/null; then
+    cp -a "$bak" "$WGOBF_WG_CONF"
+    if [[ "$want" == on ]]; then wgobf_unset IPV6; else wgobf_set IPV6 1; fi
+    systemctl restart "wg-quick@$WGOBF_IF" &>/dev/null || true
+    err "$WGOBF_IF не поднялся — IPv6 $([[ "$want" == on ]] && echo "не включён" || echo "не выключен")"
+    _wgobf_journal "wg-quick@$WGOBF_IF"
+    return 1
+  fi
   n=$(_wgobf_regen_bundles)
-  ok "Ключ заменён, комплекты перевыпущены: $n"
-  warn "Старые конфиги клиентов больше не работают — раздай новые"
-  log_info "wgobf: ключ обфускатора заменён"
+  web_vpn_changed
+  if [[ "$want" == on ]]; then
+    ok "IPv6 в туннеле включён: сеть $net6, комплекты перевыпущены: $n"
+    info "В прежних комплектах только IPv4 — они работают, IPv6 появится с новыми"
+    info "Клиенты в туннелях (WARP, Xray, exit-ноды) IPv6 не получают: туннели ведут только IPv4"
+  else
+    ok "IPv6 в туннеле выключен, комплекты перевыпущены: $n"
+  fi
+  log_info "wgobf: IPv6 $want"
 }
 
 # ── Установка / удаление ──────────────────────────────────
@@ -9981,14 +11655,19 @@ EOF
 }
 
 _wgobf_teardown() {  # keep|drop — клиентские комплекты
-  local port
+  local port p f
   port=$(wgobf_get PORT)
   systemctl disable --now "$WGOBF_UNIT" "wg-quick@$WGOBF_IF" &>/dev/null || true
+  # Службы профилей: и по state, и по их конфигам (state мог быть испорчен)
+  { wgobf_presets
+    for f in "$WGOBF_DIR"/p-*.conf; do [[ -f "$f" ]] && { p="${f##*/p-}"; echo "${p%.conf}"; }; done
+  } | sort -u | while IFS= read -r p; do _wgobf_preset_drop_unit "$p"; done
   ip link del dev "$WGOBF_IF" &>/dev/null || true
   wgobf_fw_run down
+  # Правила UFW профилей помечены «awg-wgobf-p-…» — подстрока снимает и их
   [[ -n "$port" ]] && ufw_delete_matching "$WGOBF_TAG"
   remove_unit "$WGOBF_UNIT"
-  rm -f "$WGOBF_WG_CONF" "$WGOBF_BIN" "$WGOBF_FW"
+  rm -f "$WGOBF_WG_CONF" "$WGOBF_BIN" "$WGOBF_FW" "$WGOBF_PH_BIN" "$WGOBF_PH_BIN.commit"
   _wgobf_apparmor drop || true
   rmdir "$WGOBF_LIB" 2>/dev/null || true
   rm -rf "$WGOBF_DIR"
@@ -10050,55 +11729,89 @@ wgobf_restore() {
   if [[ -d "$src/clients" ]]; then
     mkdir -p "$WGOBF_CLIENTS" && cp -a "$src/clients/." "$WGOBF_CLIENTS/" && chmod 700 "$WGOBF_CLIENTS"
   fi
-  port=$(wgobf_get PORT)
-  udp_listening "$port" && warn "UDP $port сейчас занят — обфускатор может не подняться"
+  for port in $(wgobf_ports); do
+    udp_listening "$port" && warn "UDP $port сейчас занят — обфускатор может не подняться"
+  done
+  # IPv6 из бэкапа, а у этого сервера его нет — wgobf0 поднимется, у клиентов будет только IPv4
+  [[ "$(wgobf_get IPV6)" == 1 ]] && ! wgobf_ipv6_why >/dev/null \
+    && warn "IPv6 в туннеле из бэкапа здесь не заработает: $(wgobf_ipv6_why)"
   wgobf_restart || { err "WG + обфускатор восстановлен, но не запустился"; return 1; }
-  ufw_open "$port/udp" "$WGOBF_TAG"
+  _wgobf_ufw_open_all
   ufw_forward_accept
   ok "WG + обфускатор восстановлен"
 }
 
+# Порты всех профилей — в UFW (UFW выключен — молча ничего)
+_wgobf_ufw_open_all() {
+  local p
+  ufw_open "$(wgobf_get PORT)/udp" "$WGOBF_TAG"
+  while IFS= read -r p; do
+    _wgobf_preset "$p" && ufw_open "$PP_PORT/udp" "$(_wgobf_preset_tag "$p")"
+  done < <(wgobf_presets)
+  return 0
+}
+
 # ── Меню ──────────────────────────────────────────────────
-wgobf_status() {  # [состояние порта в UFW — если уже узнано]
-  local s u="${1:-}"
+wgobf_status() {  # [состояние порта в UFW и вывод ufw status — если уже узнаны]
+  local s u="${1:-}" p port uout
+  if (( $# > 1 )); then uout="$2"; else uout=$(ufw_status_text); fi
   if ip link show "$WGOBF_IF" &>/dev/null; then s="${G}● поднят${N}"; else s="${R}○ лежит${N}"; fi
   echo -e "  $WGOBF_IF         : $s"
   if unit_active "$WGOBF_UNIT"; then s="${G}● работает${N}"; else s="${R}○ не работает${N}"; fi
   echo -e "  wg-obfuscator  : $s ${D}($(wgobf_bin_version))${N}"
   echo -e "  Вход           : ${W}$(wgobf_get ENDPOINT):$(wgobf_get PORT)/udp${N}"
-  echo -e "  Маскировка     : ${W}$(wgobf_get MASKING)${N} ${D}(у клиентов; сервер понимает любую)${N}"
+  _wgobf_preset main
+  echo -e "  Маскировка     : ${W}$PP_MASK${N} ${D}(у клиентов; сервер понимает любую), max-dummy $PP_DUMMY, idle-timeout $PP_IDLE${N}"
   echo -e "  Без обфускатора: $([[ "$(wgobf_get ALLOW_CLEAN)" == 1 ]] && echo -e "${Y}да${N}" || echo нет)"
   echo -e "  Подсеть        : $(wgobf_get NET), MTU $(wgobf_get MTU), WireGuard на $(wgobf_get WG_PORT) ${D}(снаружи закрыт)${N}"
+  if [[ "$(wgobf_get IPV6)" == 1 ]]; then echo -e "  IPv6 в туннеле : ${G}да${N} ${D}($(wgobf_get NET6))${N}"
+  else echo -e "  IPv6 в туннеле : нет"; fi
   echo -e "  Клиентов       : $(wgobf_clients | grep -c . || true)"
-  [[ -n "$u" ]] || u=$(ufw_port_state "$(wgobf_get PORT)/udp")
+  [[ -n "$u" ]] || u=$(ufw_port_state "$(wgobf_get PORT)/udp" "$uout")
   case "$u" in
     open) echo -e "  UFW            : ${G}● порт открыт${N}" ;;
     closed) echo -e "  UFW            : ${R}▲ порт $(wgobf_get PORT)/udp закрыт${N} ${D}— Сервер → Проверить и починить${N}" ;;
   esac
+  while IFS= read -r p; do
+    _wgobf_preset "$p" || continue
+    if unit_active "$(_wgobf_preset_unit "$p")"; then s="${G}●${N}"; else s="${R}○ не работает${N}"; fi
+    port="$PP_PORT/udp"
+    [[ "$(ufw_port_state "$port" "$uout")" == closed ]] && port+=" ${R}закрыт в UFW${N}"
+    echo -e "  Профиль $p: $s ${W}$port${N} $PP_MASK$( (( PP_EOBFB )) && echo ", obfuscate-bytes $PP_EOBFB")" \
+      "${D}— клиентов: $(_wgobf_preset_clients "$p" | grep -c . || true)${N}"
+  done < <(wgobf_presets)
+  return 0
 }
 
 wgobf_settings() {
-  local c mask clean
-  mask=$(wgobf_get MASKING); clean=$(wgobf_get ALLOW_CLEAN)
+  local c mask clean v6
+  mask=$(wgobf_get MASKING); clean=$(wgobf_get ALLOW_CLEAN); v6=$(wgobf_get IPV6)
+  _wgobf_preset main
   echo -e "  ${C}1)${N} Маскировка клиентов: ${W}$mask${N} → $([[ "$mask" == STUN ]] && echo NONE || echo STUN)"
   echo -e "  ${C}2)${N} Клиенты без обфускатора: ${W}$([[ "$clean" == 1 ]] && echo да || echo нет)${N} → $([[ "$clean" == 1 ]] && echo нет || echo да)"
   echo -e "  ${C}3)${N} Сменить ключ обфускатора"
-  read_choice c "${C}  Выбор (0 — назад): ${N}" 0 3 0
+  echo -e "  ${C}4)${N} max-dummy: ${W}$PP_DUMMY${N} ${D}— до скольки байт мусора в пакет (0-1024)${N}"
+  echo -e "  ${C}5)${N} idle-timeout: ${W}$PP_IDLE${N} ${D}— через сколько секунд тишины забыть клиента${N}"
+  echo -e "  ${C}6)${N} IPv6 в туннеле: ${W}$([[ "$v6" == 1 ]] && echo да || echo нет)${N} → $([[ "$v6" == 1 ]] && echo нет || echo да)"
+  read_choice c "${C}  Выбор (0 — назад): ${N}" 0 6 0
   case "$c" in
     1) wgobf_set_masking "$([[ "$mask" == STUN ]] && echo NONE || echo STUN)" ;;
     2) wgobf_set_clean "$([[ "$clean" == 1 ]] && echo 0 || echo 1)" ;;
-    3) warn "После смены ключа ВСЕ клиенты отключатся, пока не получат новый комплект"
-       read_confirm "${R}  Сменить ключ? (введи yes): ${N}" && { wgobf_rotate_key || true; } ;;
+    3) warn "После смены ключа клиенты основного профиля отключатся, пока не получат новый комплект"
+       read_confirm "${R}  Сменить ключ? (введи yes): ${N}" && { wgobf_rotate_key main || true; } ;;
+    4) read_line c "${C}  max-dummy (0-1024, Enter — отмена): ${N}"
+       [[ -n "$c" ]] && { wgobf_preset_set main "dummy=$c" || true; } ;;
+    5) read_line c "${C}  idle-timeout, секунд (10-86400, Enter — отмена): ${N}"
+       [[ -n "$c" ]] && { wgobf_preset_set main "idle=$c" || true; } ;;
+    6) wgobf_ipv6 "$([[ "$v6" == 1 ]] && echo off || echo on)" || true ;;
   esac
   return 0
 }
 
-# Маскировка у клиентов: STUN|NONE. Сервер в режиме AUTO понимает обе.
+# Маскировка у клиентов основного профиля: STUN|NONE. Сервер в режиме AUTO понимает обе.
 wgobf_set_masking() {
   [[ "$1" =~ ^(STUN|NONE)$ ]] || { err "Маскировка: STUN | NONE"; return 1; }
-  wgobf_set MASKING "$1"
-  ok "Маскировка $1, комплекты перевыпущены: $(_wgobf_regen_bundles)"
-  info "Старые комплекты продолжат работать"
+  wgobf_preset_set main "masking=$1"
 }
 
 wgobf_set_clean() {  # 1 — пускать клиентов без обфускатора
@@ -10106,6 +11819,97 @@ wgobf_set_clean() {  # 1 — пускать клиентов без обфуск
   wgobf_set ALLOW_CLEAN "$1"
   _wgobf_write_service_files && systemctl restart "$WGOBF_UNIT" &>/dev/null
   ok "Клиенты без обфускатора: $([[ "$1" == 1 ]] && echo да || echo нет), комплекты перевыпущены: $(_wgobf_regen_bundles)"
+}
+
+_wgobf_preset_line() {  # профиль → «порт маскировка …» (после _wgobf_preset)
+  echo "$PP_PORT/udp, $PP_MASK$( (( PP_EOBFB )) && echo ", obfuscate-bytes $PP_EOBFB"), max-dummy $PP_DUMMY, idle $PP_IDLE"
+}
+
+# Выбор профиля → CHOSEN
+_wgobf_preset_pick() {  # подпись
+  local names=(main) i c
+  mapfile -t -O 1 names < <(wgobf_presets)
+  for i in "${!names[@]}"; do
+    _wgobf_preset "${names[$i]}" || continue
+    echo -e "  ${C}$((i + 1)))${N} $([[ "${names[$i]}" == main ]] && echo основной || echo "${names[$i]}") ${D}$(_wgobf_preset_line)${N}"
+  done
+  read_choice c "${C}  ${1:-Профиль} (0 — отмена): ${N}" 0 "${#names[@]}" 0
+  (( c )) || return 1
+  CHOSEN="${names[$((c - 1))]}"
+}
+
+_wgobf_preset_new() {
+  local name c mask=MEDIA obfb="" port
+  read_line name "${C}  Имя профиля (латиница, цифры, _; до 16): ${N}"
+  [[ -n "$name" ]] || return 0
+  echo -e "  ${C}1)${N} MEDIA ${D}— под видеопоток RTP (форк Phobos)${N} ${C}(рекомендуется)${N}"
+  echo -e "  ${C}2)${N} STUN ${D}— под видеозвонок${N}"
+  echo -e "  ${C}3)${N} NONE ${D}— только XOR${N}"
+  read_choice c "${C}  Маскировка [1-3] (Enter = 1): ${N}" 1 3 1
+  case "$c" in 2) mask=STUN ;; 3) mask=NONE ;; esac
+  if [[ "$mask" != MEDIA ]]; then
+    read_line obfb "${C}  obfuscate-bytes: Enter — весь пакет (как ClusterM), или 4-1500: ${N}"
+  fi
+  read_line port "${C}  UDP-порт: 443 или 1024-65535 (Enter — случайный): ${N}"
+  wgobf_preset_add "$name" "masking=$mask" ${obfb:+"obfb=$obfb"} ${port:+"port=$port"} || true
+}
+
+wgobf_presets_menu() {
+  local c names=() i p def v name
+  while true; do
+    mapfile -t names < <(wgobf_presets)
+    def=$(wgobf_default_preset)
+    echo ""
+    hdr "Профили обфускации"
+    echo -e "  ${D}Профиль — свой порт, ключ и маскировка; все ведут в тот же $WGOBF_IF.${N}"
+    echo -e "  ${D}Профиль клиенту задаёт только его комплект. Новые клиенты: $(_wgobf_preset_label "$def").${N}"
+    _wgobf_preset main
+    echo -e "  ${C}1)${N} основной ${D}$(_wgobf_preset_line)${N}"
+    for i in "${!names[@]}"; do
+      _wgobf_preset "${names[$i]}" || continue
+      echo -e "  ${C}$((i + 2)))${N} ${names[$i]} ${D}$(_wgobf_preset_line); клиентов: $(_wgobf_preset_clients "${names[$i]}" | grep -c . || true)${N}"
+    done
+    echo -e "  ${C}a)${N} Новый профиль"
+    echo -e "  ${C}c)${N} Профиль клиента"
+    echo -e "  ${W}0)${N} ← Назад"
+    read_choice c "${C}  Номер профиля, a или c: ${N}" 0 $(( ${#names[@]} + 1 )) 0 "a|c"
+    case "$c" in
+      0) return 0 ;;
+      a) _wgobf_preset_new; pause; continue ;;
+      c) _wgobf_pick_client && name="$CHOSEN" && _wgobf_preset_pick "Профиль для $CHOSEN" \
+           && { wgobf_assign "$name" "$CHOSEN" || true; }
+         pause; continue ;;
+      1) p=main ;;
+      *) p="${names[$((c - 2))]}" ;;
+    esac
+    _wgobf_preset "$p" || continue
+    echo -e "  ${W}$(_wgobf_preset_label "$p")${N}: $(_wgobf_preset_line)"
+    echo -e "  ${C}1)${N} Маскировка"
+    echo -e "  ${C}2)${N} max-dummy"
+    echo -e "  ${C}3)${N} idle-timeout"
+    [[ "$p" == main ]] || echo -e "  ${C}4)${N} obfuscate-bytes"
+    echo -e "  ${C}5)${N} Для новых клиентов"
+    echo -e "  ${C}6)${N} Сменить ключ"
+    [[ "$p" == main ]] || echo -e "  ${R}7)${N} Удалить профиль"
+    read_choice c "${C}  Выбор (0 — назад): ${N}" 0 7 0
+    case "$c" in
+      1) if [[ "$p" == main ]]; then read_line v "${C}  STUN или NONE: ${N}"; else read_line v "${C}  MEDIA, STUN или NONE: ${N}"; fi
+         [[ -n "$v" ]] && { wgobf_preset_set "$p" "masking=$v" || true; } ;;
+      2) read_line v "${C}  max-dummy (0-1024): ${N}"; [[ -n "$v" ]] && { wgobf_preset_set "$p" "dummy=$v" || true; } ;;
+      3) read_line v "${C}  idle-timeout, секунд (10-86400): ${N}"; [[ -n "$v" ]] && { wgobf_preset_set "$p" "idle=$v" || true; } ;;
+      4) [[ "$p" == main ]] && continue
+         read_line v "${C}  obfuscate-bytes: 0 — весь пакет (у MEDIA — 16), или 4-1500: ${N}"
+         [[ -n "$v" ]] && { wgobf_preset_set "$p" "obfb=$v" || true; } ;;
+      5) wgobf_preset_default "$p" || true ;;
+      6) warn "Клиенты профиля отключатся, пока не получат новый комплект"
+         read_confirm "${R}  Сменить ключ? (введи yes): ${N}" && { wgobf_rotate_key "$p" || true; } ;;
+      7) [[ "$p" == main ]] && continue
+         read_confirm "${R}  Удалить профиль $p? Его клиенты перейдут на основной (введи yes): ${N}" \
+           && { wgobf_preset_del "$p" || true; } ;;
+      *) continue ;;
+    esac
+    pause
+  done
 }
 
 do_wgobf_menu() {
@@ -10135,9 +11939,10 @@ do_wgobf_menu() {
     echo -e "  ${C}7)${N} Перезапустить"
     echo -e "  ${C}8)${N} Настройки"
     echo -e "  ${C}9)${N} Выход клиентов ${D}— $(_wgobf_route_label "$(wgobf_get ROUTE)")${N}"
-    echo -e "  ${R}10)${N} Удалить WG + обфускатор"
+    echo -e "  ${C}10)${N} Профили обфускации ${D}— MEDIA, obfuscate-bytes, свои порты${N}"
+    echo -e "  ${R}11)${N} Удалить WG + обфускатор"
     echo -e "  ${W}0)${N} ← Назад"
-    read_choice c "${C}  Выбор [0-10]: ${N}" 0 10 0
+    read_choice c "${C}  Выбор [0-11]: ${N}" 0 11 0
     case "$c" in
       1) read_line name "${C}  Имя клиента: ${N}"
          name="${name// /}"
@@ -10152,14 +11957,16 @@ do_wgobf_menu() {
       7) wgobf_restart && ok "Перезапущено" || true ;;
       8) wgobf_settings || true ;;
       9) wgobf_route_menu || true ;;
-      10) wgobf_remove || true ;;
+      10) wgobf_presets_menu || true; continue ;;
+      11) wgobf_remove || true ;;
       0) return 0 ;;
     esac
     pause
   done
 }
 
-# awg2 --wgobf add ИМЯ | del ИМЯ | bundle ИМЯ | rotate-key | restart
+# awg2 --wgobf add ИМЯ [ПРОФИЛЬ] | del ИМЯ | bundle ИМЯ | rotate-key [ПРОФИЛЬ] | restart
+#   | preset add|set ИМЯ ключ=значение... | preset del|default ИМЯ | assign КЛИЕНТ ПРОФИЛЬ | ipv6 on|off
 wgobf_cli() {
   local cmd="${1:-}" name="${2:-}"
   wgobf_installed || { err "WG + обфускатор не установлен"; return 1; }
@@ -10168,14 +11975,23 @@ wgobf_cli() {
     rename) [[ -n "$name" && -n "${3:-}" ]] || { err "Использование: awg2 --wgobf rename СТАРОЕ НОВОЕ"; return 1; } ;;
   esac
   case "$cmd" in
-    add) wgobf_add_client "$name" ;;
+    add) wgobf_add_client "$name" "${3:-}" ;;
     del) wgobf_delete_client "$name" ;;
     rename) wgobf_rename_client "$name" "${3:-}" ;;
-    bundle) wgobf_clients | grep -qxF "$name" || { err "Клиента $name нет"; return 1; }
+    bundle) grep -qxF -- "$name" <<< "$(wgobf_clients)" || { err "Клиента $name нет"; return 1; }
             wgobf_write_bundle "$name" && ok "$WGOBF_CLIENTS/$name" ;;
-    rotate-key) wgobf_rotate_key ;;
+    rotate-key) wgobf_rotate_key "${name:-main}" ;;
     restart) wgobf_restart && ok "Перезапущено" ;;
-    *) err "Команда: add ИМЯ | del ИМЯ | rename СТАРОЕ НОВОЕ | bundle ИМЯ | rotate-key | restart"; return 1 ;;
+    preset) shift 2 || true
+            case "$name" in
+              add) wgobf_preset_add "$@" ;; set) wgobf_preset_set "$@" ;;
+              del) wgobf_preset_del "${1:-}" ;; default) wgobf_preset_default "${1:-}" ;;
+              *) err "preset add|set ИМЯ ключ=значение... | preset del|default ИМЯ"; return 1 ;;
+            esac ;;
+    assign) wgobf_assign "$name" "${3:-}" ;;
+    ipv6) wgobf_ipv6 "$name" ;;
+    *) err "Команда: add ИМЯ [ПРОФИЛЬ] | del ИМЯ | rename СТАРОЕ НОВОЕ | bundle ИМЯ | rotate-key [ПРОФИЛЬ] | restart"
+       err "  | preset add|set ИМЯ ключ=значение... | preset del|default ИМЯ | assign КЛИЕНТ ПРОФИЛЬ | ipv6 on|off"; return 1 ;;
   esac
 }
 
@@ -10491,13 +12307,104 @@ backup_create() {
 }
 
 _restore_list() {  # → строки «путь» (новые сверху)
-  find "$BACKUP_DIR" -maxdepth 1 \( -type d -name 'awg2_backup_*' -o -type f -name '*.tar.gz' \) \
+  find "$BACKUP_DIR" -maxdepth 1 \( -type d -name 'awg2_backup_*' -o -type f \( -name '*.tar.gz' -o -name '*.tar.gz.enc' \) \) \
     -printf '%T@ %p\n' 2>/dev/null | sort -rn | cut -d' ' -f2-
+}
+
+# ── Пароль бэкапов ────────────────────────────────────────
+# Файлы бэкапа, которые уходят с сервера (в чат бота, автобэкап, скачивание в
+# панели), шифруются: AES-256-CBC, ключ из пароля — PBKDF2-SHA256. Формат —
+# обычный «openssl enc»: файл открывается на любом компьютере с openssl. Бэкапы
+# в ~/awg_backup остаются как есть: они и так только у root. Пароль лежит на
+# сервере (иначе не зашифровать автобэкап) — защищает копии вне сервера.
+# Пароль никогда не идёт аргументом команды (его видно в ps): только файлом.
+backup_key_on() { [[ -s "$BACKUP_KEY" ]]; }
+
+_backup_openssl() {  # [-d] из в файл_пароля
+  local d=()
+  [[ "$1" == -d ]] && { d=(-d); shift; }
+  openssl enc ${d[@]+"${d[@]}"} -aes-256-cbc -pbkdf2 -iter "$BACKUP_ENC_ITER" -md sha256 -salt \
+    -in "$1" -out "$2" -pass "file:$3" 2>/dev/null
+}
+
+# Зашифрован ли файл: «openssl enc -salt» пишет в начало «Salted__»
+# (нули из заголовка gzip убираются: иначе bash ругается на них в $(...))
+backup_encrypted() { [[ -f "$1" && "$(head -c 8 "$1" 2>/dev/null | tr -d '\0')" == Salted__ ]]; }
+
+# Расшифровать и проверить: битый файл и неверный пароль — не архив
+_backup_decrypt() {  # из в файл_пароля
+  [[ -s "$3" ]] || return 1
+  if _backup_openssl -d "$1" "$2" "$3" && gzip -t "$2" 2>/dev/null; then return 0; fi
+  rm -f "$2"
+  return 1
+}
+
+# Пароль — первой строкой stdin: 8–128 символов, латиница, цифры, знаки
+# (так он одинаково вводится на любом компьютере), без пробелов по краям
+# (Telegram их обрезает).
+backup_key_set() {
+  local pw="" re='^[[:graph:]]([[:print:]]*[[:graph:]])?$' good=0
+  IFS= read -r pw || [[ -n "$pw" ]] || { err "Пароль не передан"; return 1; }
+  pw="${pw%$'\r'}"
+  # Классы символов — в локали C (только ASCII); проверка — без запуска
+  # других программ: пароль не должен попасть в их аргументы
+  ( LC_ALL=C; [[ "$pw" =~ $re ]] ) && good=1
+  if (( ${#pw} < 8 || ${#pw} > 128 )); then err "Пароль — от 8 до 128 символов"; return 1; fi
+  (( good )) || { err "В пароле — только латиница, цифры и знаки, без пробелов по краям"; return 1; }
+  need_cmds openssl:openssl || return 1
+  mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR"
+  printf '%s\n' "$pw" | write_file "$BACKUP_KEY" 600 || { err "Пароль не записан"; return 1; }
+  log_info "бэкапы: пароль задан"
+  ok "Пароль задан: файлы бэкапов, которые уходят с сервера, теперь зашифрованы. Запиши его — без него их не открыть"
+}
+
+backup_key_clear() {
+  rm -f "$BACKUP_KEY"
+  log_info "бэкапы: пароль убран"
+  ok "Пароль убран: файлы бэкапов уходят с сервера без шифрования"
+}
+
+# Бэкап из списка — на выдачу (бот, панель): каталог полного — в tar.gz, с
+# паролем — зашифрован. Отдельный файл в BACKUP_OUT: забравший удаляет его,
+# забытые старше часа удаляются здесь же. Выдаётся только бэкап из списка —
+# иначе это чтение любого файла сервера.
+PACK_PATH="" PACK_ENC=0
+backup_pack() {  # путь
+  local src="$1" p found=0 out name
+  PACK_PATH="" PACK_ENC=0
+  while IFS= read -r p; do [[ "$p" == "$src" ]] && { found=1; break; }; done < <(_restore_list)
+  (( found )) || { err "Такого бэкапа нет: ${src##*/}"; return 1; }
+  mkdir -p "$BACKUP_OUT" && chmod 700 "$BACKUP_OUT" || return 1
+  find "$BACKUP_OUT" -mindepth 1 -maxdepth 1 -mmin +60 -exec rm -rf {} + 2>/dev/null || true
+  out=$(mktemp -d "$BACKUP_OUT/XXXXXX") || { err "Нет места для файла бэкапа"; return 1; }
+  name="${src##*/}"
+  if [[ -d "$src" ]]; then
+    name+=".tar.gz"
+    (umask 077 && tar -czf "$out/$name" -C "${src%/*}" "${src##*/}") \
+      || { rm -rf "$out"; err "Архив бэкапа не записан — проверь место на диске"; return 1; }
+  else
+    cp "$src" "$out/$name" || { rm -rf "$out"; err "Бэкап не скопирован — проверь место на диске"; return 1; }
+  fi
+  chmod 600 "$out/$name"
+  if backup_encrypted "$out/$name"; then
+    PACK_ENC=1
+  elif backup_key_on; then
+    need_cmds openssl:openssl || { rm -rf "$out"; return 1; }
+    if ! _backup_openssl "$out/$name" "$out/$name.enc" "$BACKUP_KEY"; then
+      rm -rf "$out"; err "Бэкап не зашифрован — файл не выдан"; return 1
+    fi
+    rm -f "$out/$name"
+    name+=".enc"; PACK_ENC=1
+    chmod 600 "$out/$name"
+  fi
+  PACK_PATH="$out/$name"
 }
 
 # Каталог с ${AWG_IF}.conf из любого бэкапа: каталог полного бэкапа, его архив,
 # авто-бэкап (пути от корня) или архив бота прежних версий (${AWG_IF}.conf + clients/).
-RESTORE_SRC=""
+# Зашифрованный — пароль из файла RESTORE_PASS (присланный), затем свой; не
+# подошёл — код 4.
+RESTORE_SRC="" RESTORE_PASS=""
 _restore_prepare() {
   local src="$1" tmp d
   RESTORE_SRC=""
@@ -10507,6 +12414,14 @@ _restore_prepare() {
   fi
   [[ -f "$src" ]] || { err "Нет файла $src"; return 1; }
   mktmp tmp -d || return 1
+  if backup_encrypted "$src"; then
+    need_cmds openssl:openssl || return 1
+    if [[ -n "$RESTORE_PASS" ]] && _backup_decrypt "$src" "$tmp/dec.tar.gz" "$RESTORE_PASS"; then :
+    elif backup_key_on && _backup_decrypt "$src" "$tmp/dec.tar.gz" "$BACKUP_KEY"; then :
+    elif [[ -n "$RESTORE_PASS" ]]; then err "Пароль не подходит к бэкапу (или файл повреждён)"; return 4
+    else err "Бэкап зашифрован — нужен пароль"; return 4; fi
+    src="$tmp/dec.tar.gz"
+  fi
   py safe-untar "$src" "$tmp/x" || { err "Архив не распаковался"; return 1; }
   if [[ -f "$tmp/x/${AWG_IF}.conf" ]]; then d="$tmp/x"
   elif [[ -f "$tmp/x$SERVER_CONF" ]]; then d="$tmp/x"; cp -a "$tmp/x$SERVER_CONF" "$d/${AWG_IF}.conf"
@@ -10663,6 +12578,50 @@ _restore_hooks() {  # конфиг [разрешённые команды…]
   warn "Команды убраны из ${conf##*/}"
 }
 
+# Подготовить бэкап; зашифрованный без подходящего пароля — спросить его
+# (до трёх раз). Пароль — во временный файл (RESTORE_PASS), не в аргументы.
+_restore_ask_pass() {  # путь
+  local rc=0 try pw f
+  _restore_prepare "$1" || rc=$?
+  (( rc == 4 )) || return "$rc"
+  mktmp f || return 1
+  for try in 1 2 3; do
+    IFS= read -rs -p "  Пароль бэкапа (Enter — отмена): " pw; echo ""
+    [[ -n "$pw" ]] || return 1
+    printf '%s\n' "$pw" > "$f"
+    RESTORE_PASS="$f"; rc=0
+    _restore_prepare "$1" || rc=$?
+    (( rc == 4 )) || return "$rc"
+  done
+  return 4
+}
+
+do_backup_key() {
+  local c pw pw2
+  echo ""
+  hdr "Пароль бэкапов"
+  echo -e "  ${D}Файлы бэкапов, которые уходят с сервера (в Telegram, скачивание в панели),"
+  echo -e "  шифруются паролем (AES-256). Бэкапы на сервере остаются как есть. На этом сервере"
+  echo -e "  восстановление без ввода пароля; на другом — спросит его. На компьютере:"
+  echo -e "  openssl enc -d -aes-256-cbc -pbkdf2 -iter $BACKUP_ENC_ITER -md sha256 -in ФАЙЛ.enc -out бэкап.tar.gz${N}"
+  echo ""
+  if backup_key_on; then echo -e "  Пароль : ${G}● задан${N}"; else echo -e "  Пароль : ${D}○ не задан${N}"; fi
+  echo ""
+  echo -e "  ${C}1)${N} $(backup_key_on && echo "Сменить" || echo "Задать") пароль"
+  backup_key_on && echo -e "  ${C}2)${N} Убрать пароль"
+  echo -e "  ${W}0)${N} ← Назад"
+  read_choice c "${C}  Выбор: ${N}" 0 "$(backup_key_on && echo 2 || echo 1)" 0
+  case "$c" in
+    1) IFS= read -rs -p "  Новый пароль (8–128 символов): " pw; echo ""
+       [[ -n "$pw" ]] || return 0
+       # Ввод не виден: опечатка — и зашифрованные бэкапы не открыть
+       IFS= read -rs -p "  Ещё раз: " pw2; echo ""
+       [[ "$pw" == "$pw2" ]] || { err "Пароли не совпали — пароль не изменён"; return 1; }
+       printf '%s\n' "$pw" | backup_key_set ;;
+    2) backup_key_clear ;;
+  esac
+}
+
 do_restore() {
   local list=() i c src name opts=() bad
   mapfile -t list < <(_restore_list)
@@ -10675,7 +12634,7 @@ do_restore() {
   read_choice c "${C}  Бэкап (Enter = 1, 0 — отмена): ${N}" 0 "${#list[@]}" 1
   (( c )) || return 0
   src="${list[$((c - 1))]}"
-  _restore_prepare "$src" || return 1
+  _restore_ask_pass "$src" || return 1
   bad=$(py meta-check "$RESTORE_SRC/${AWG_IF}.conf" 2>/dev/null | awk -F'\t' '{printf "%s%s (%s)", (NR > 1 ? ", " : ""), $1, $2}')
   [[ -n "$bad" ]] && warn "В бэкапе у клиентов повреждены метки: $bad — срок или лимит: клиент будет заблокирован до исправления"
   read_confirm "${R}  Текущий сервер будет заменён. Продолжить? (введи yes): ${N}" || return 0
@@ -10689,10 +12648,10 @@ do_restore() {
 backup_restore() {
   local src="$1" label="${1##*/}" port f bad
   shift
-  command -v ${awg_quick} &>/dev/null || { err "Нет ${awg_quick} — сначала установи компоненты (Сервер → Установить компоненты)"; return 1; }
-  _restore_prepare "$src" || return 1
+  command -v awg-quick &>/dev/null || { err "Нет awg-quick — сначала установи компоненты (Сервер → Установить компоненты)"; return 1; }
+  _restore_prepare "$src" || return $?
   src="$RESTORE_SRC"
-  ${awg_quick} down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
+  awg-quick down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
   [[ -f "$SERVER_CONF" ]] && cp -a "$SERVER_CONF" "$SERVER_CONF.pre_restore.$(date +%s)"
   _restore_awg_files "$src"
   _restore_hooks "$SERVER_CONF" || return 1
@@ -10797,7 +12756,7 @@ _amnezia_proto() {  # каталог
 # есть; components — нет awg/awg-quick; proto — модуль не умеет версию.
 amnezia_blockers() {  # [версия]
   server_exists && echo server
-  { command -v awg && command -v ${awg_quick}; } &>/dev/null || { echo components; return 0; }
+  { command -v awg && command -v awg-quick; } &>/dev/null || { echo components; return 0; }
   local rc=0
   if [[ "${1:-2.0}" == 3* ]]; then
     proto_supported "$1" || rc=$?
@@ -10862,7 +12821,7 @@ amnezia_migrate() {
   S_PORT="$port"
   if ! server_start_new || ! _amnezia_up_ok "$port"; then
     err "${AWG_IF} не поднялся — возвращаю Amnezia"
-    ${awg_quick} down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
+    awg-quick down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
     systemctl disable ${awg_quick}@${AWG_IF} &>/dev/null || true
     rm -f "$SERVER_CONF"
     _amnezia_back "$c" "$restart" && ok "Amnezia снова работает ($c)"
@@ -10889,7 +12848,7 @@ amnezia_revert() {
   if server_exists; then
     # Клиенты, созданные в Тулзе после переноса, остаются в бэкапе
     backup_create >/dev/null 2>&1 && info "Бэкап сервера Тулзы — в $BACKUP_DIR"
-    ${awg_quick} down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
+    awg-quick down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
     systemctl disable ${awg_quick}@${AWG_IF} &>/dev/null || true
     rm -f "$SERVER_CONF"
   fi
@@ -11263,6 +13222,8 @@ helpers_refresh() {
   # Исходник модуля в DKMS поставила прежняя версия: без правки автосборка
   # DKMS при обновлении ядра (Ubuntu 7.0.0-38) упала бы
   _mod_src_patch "$MOD_SRC_DIR"
+  # Автосборка модуля под новые ядра — и у тех, у кого модуль стоял до неё
+  kfix_install &>/dev/null || true
   if [[ -f "$WARP_AUTOSTART_SCRIPT" ]]; then
     emit_script "$WARP_AUTOSTART_SCRIPT" 'warp_wg_bringup' \
       WARP_CONF WARP_IF WARP_TABLE WARP_PEERS "${RT_FUNCS[@]}" warp_awg_params warp_wg_bringup
@@ -11273,8 +13234,9 @@ helpers_refresh() {
   [[ -f "$USQUE_UP_HOOK" ]] && _usque_write &>/dev/null
   if [[ -f "$DNS_PROXY_STATE" ]]; then
     _dns_emit_helpers &>/dev/null
-    # Прежние версии ставили блок DoT в FORWARD ниже ACCEPT — он не работал
-    iface_up && { dns_rules_down; dns_rules_up; }
+    # Прежние версии ставили блок DoT в FORWARD ниже ACCEPT — он не работал;
+    # перехват на wgobf0 (WG + обфускатор) — с v1.2.64
+    iface_up && { dns_rules_down; dns_rules_up; dns_ufw_allow; }
   fi
   if (( $(cascade_count) )); then
     _cascade_persist && cascade_apply_all
@@ -11287,6 +13249,8 @@ helpers_refresh() {
   fi
   antiscan_on && _antiscan_emit &>/dev/null
   vkblock_on && _vkblock_emit &>/dev/null
+  rublock_on && _rublock_emit &>/dev/null
+  smtpblock_on && _smtpblock_emit &>/dev/null
   rudirect_on && _rudirect_emit &>/dev/null
   tunfail_any_block && _tunfail_emit &>/dev/null
   # Маршруты Xray: с v1.2.0 перед inbound tun нет NAT (свой выход клиенту)
@@ -11295,8 +13259,19 @@ helpers_refresh() {
   # готовый конфиг сразу, а не при следующем «Включить»
   [[ -f "$XRAY_CONF" ]] && py xray-compat "$XRAY_CONF"
   # Xray прежних версий жил во временных юнитах и перезагрузку не переживал
-  [[ -f "$XRAY_STATE" && ! -f "/etc/systemd/system/$XRAY_UNIT" ]] && ! xray_is_up && rm -f "$XRAY_STATE"
+  [[ -f "$XRAY_STATE" ]] && ! unit_file_exists "$XRAY_UNIT" && ! xray_is_up && rm -f "$XRAY_STATE"
+  # С v1.2.70 у юнитов маршрутов Xray и его tun2socks — условие самого Xray:
+  # юниты заново (режим — по юниту tun2socks), упавший без Xray — не «failed»
+  if unit_file_exists "$XRAY_ROUTING_UNIT"; then
+    _xray_write_units "$(unit_file_exists "$XRAY_TUN_UNIT" && echo tun2socks || echo native)" &>/dev/null
+    [[ -f "$XRAY_STATE" ]] || systemctl reset-failed "$XRAY_ROUTING_UNIT" &>/dev/null
+  fi
   wgobf_installed && _wgobf_write_service_files
+  # С v1.2.72 клиенты в туннеле видят соседей: правило «к клиентам — по main»
+  # ставит подъём туннеля, а уже работающему — сразу
+  if grep -qE "lookup [0-9]+\$" <<< "$(ip rule show 2>/dev/null)"; then
+    rt_local_rule "$(server_net 2>/dev/null)" "$(wgobf_get NET 2>/dev/null)"
+  fi
   # Веб-панель: скрипт правила доступа и его запуск в юните — до старта панели
   if web_installed; then _web_fw_emit && web_write_unit; fi
   echo "$stamp" > "$mark"
@@ -11850,6 +13825,11 @@ _web_fw_nets() {  # → подсети, которым можно, по одно
   n=$(server_net 2>/dev/null) && echo "$n"
   n=$(sed -n 's/^NET=//p' "$WGOBF_STATE" 2>/dev/null | head -1)
   if valid_cidr "$n"; then echo "$n"; fi
+  # IPv6 в туннеле обфускатора — и его сеть
+  if [[ "$(sed -n 's/^IPV6=//p' "$WGOBF_STATE" 2>/dev/null | head -1)" == 1 ]]; then
+    n=$(sed -n 's/^NET6=//p' "$WGOBF_STATE" 2>/dev/null | head -1)
+    if [[ "$n" =~ ^fd[0-9a-f]{2}(:[0-9a-f]{1,4}){3}::/64$ ]]; then echo "$n"; fi
+  fi
   return 0
 }
 
@@ -11992,6 +13972,9 @@ web_vpn_nets() {
   n=$(server_net 2>/dev/null) && echo "$n"
   n=$(wgobf_get NET 2>/dev/null)
   if valid_cidr "$n"; then echo "$n"; fi
+  # IPv6 в туннеле обфускатора: его клиенты приходят и с адресов этой сети
+  n=$(wgobf_get NET6 2>/dev/null)
+  if [[ "$(wgobf_get IPV6 2>/dev/null)" == 1 && "$n" =~ ^fd[0-9a-f]{2}(:[0-9a-f]{1,4}){3}::/64$ ]]; then echo "$n"; fi
   return 0
 }
 
@@ -12516,7 +14499,7 @@ _antiscan_rule_down() {  # iptables|ip6tables набор
 
 # Выше нашего правила можно только то, что сканер не пропускает: DROP и
 # REJECT (порт WireGuard обфускатора) и правила для своих интерфейсов Тулзы
-# (ACCEPT DNS с awg0) — их трафик и так не из внешних сетей.
+# (ACCEPT DNS с ${AWG_IF}) — их трафик и так не из внешних сетей.
 _antiscan_rule_first() {  # iptables|ip6tables
   "$1" -S INPUT 2>/dev/null | awk -v tag="$ANTISCAN_TAG" -v own=" $OWN_IFACES lo " '
     $1 != "-A" { next }
@@ -13300,6 +15283,548 @@ vkblock_remove() {
   rm -rf "$VKBLOCK_DIR" "$VKBLOCK_SCRIPT" "$VKBLOCK_LOG"
 }
 
+# ═════ rublock ═════
+# РФ мимо VPN: клиенты VPN (${AWG_IF} и WG + обфускатор) не ходят через сервер в
+# сети России. Российские сайты и приложения на телефоне с VPN не видят адрес
+# сервера и не могут сдать его как VPN — нужно зарубежному серверу. Российские
+# сервисы у клиентов через VPN не откроются — их пускают мимо туннеля
+# (раздельное туннелирование в приложении VPN). Противоположно «РФ напрямую»:
+# включено может быть что-то одно.
+#
+# Как устроено: набор ipset сетей России (список и проверка — те же, что у «РФ
+# напрямую»), пакеты клиентов к ним помечаются в mangle PREROUTING, а правило
+# ip rule «prohibit» с приоритетом 85 — раньше «РФ напрямую» (90) и туннелей
+# (100-249) — отвечает отказом (ICMP «запрещено»): соединение у клиента сразу
+# обрывается, а не висит до таймаута, как при DROP. Частоту ICMP ядро
+# ограничивает (на клиента ~1 в секунду после запаса) — при шквале соединений
+# часть получит отказ через 1-3 с повторов; системный лимит не трогаем.
+# Правила маршрутизации от порядка в FORWARD не зависят. Свой трафик сервера и
+# пакеты к его адресам не трогаются.
+#
+# Служба ставит набор и правила при загрузке, таймер раз в час лечит их, раз в
+# сутки обновляет список. Без сети — на сохранённом.
+
+_rublock_get() { sed -n "s/^$1=//p" "$RUBLOCK_CONF" 2>/dev/null | tail -1; }
+
+_rublock_set() {  # КЛЮЧ ЗНАЧЕНИЕ
+  local v="${2//[$'\n\r']/ }"
+  mkdir -p "$RUBLOCK_DIR" && chmod 700 "$RUBLOCK_DIR"
+  { grep -v "^$1=" "$RUBLOCK_CONF" 2>/dev/null; printf '%s=%s\n' "$1" "$v"; } | write_file "$RUBLOCK_CONF" 600
+}
+
+_rublock_log() { mkdir -p "$(dirname "$RUBLOCK_LOG")"; echo "[$(date '+%F %T')] $*" >> "$RUBLOCK_LOG"; }
+
+_rublock_fail() { _rublock_set ERROR "$1"; _rublock_log "$1"; return 1; }
+
+rublock_on() { [[ "$(_rublock_get ON)" == 1 ]]; }
+
+# Скачать список РФ: по очереди из источников «РФ напрямую», первый прошедший
+# ту же проверку. Не прошёл — остаётся прежний.
+_rublock_fetch() {
+  local tmp src lbl n s4 why="" keep="оставлен прежний список"
+  mkdir -p "$RUBLOCK_DIR" && chmod 700 "$RUBLOCK_DIR"
+  [[ -s "$RUBLOCK_DIR/ru.list" ]] || keep="список не принят"
+  tmp=$(mktemp "$RUBLOCK_DIR/.dl.XXXXXX") || return 1
+  for src in $RUDIRECT_SRCS; do
+    lbl="${src#https://}"
+    if [[ "$lbl" == raw.githubusercontent.com/* ]]; then lbl="${lbl#*/}"; lbl="${lbl%%/*}"
+    else lbl="${lbl%%/*}"; lbl="${lbl#www.}"; fi
+    if ! curl -fsS --proto '=https' --max-time 60 --max-filesize 5000000 -o "$tmp" "$src" 2>/dev/null; then
+      _rublock_log "${src#https://}: не скачался"; why+="${why:+; }$lbl: не скачался"; continue
+    fi
+    read -r n s4 _ < <(_antiscan_parse 4 < "$tmp" | _antiscan_span)
+    if (( n < RUDIRECT_MIN || n > 100000 || s4 < RUDIRECT_MINADDR || s4 > RUDIRECT_MAX4 )); then
+      _rublock_log "${src#https://}: $n сетей, $s4 адресов — не похоже на список РФ"
+      why+="${why:+; }$lbl: $n сетей, $s4 адресов — не похоже на список РФ"; continue
+    fi
+    chmod 600 "$tmp" && mv -f "$tmp" "$RUBLOCK_DIR/ru.list" || return 1
+    _rublock_set ERROR ""
+    _rublock_set UPDATED "$(date +%s)"
+    _rublock_set SRC "$lbl"
+    _rublock_log "список РФ: $n сетей, $s4 адресов (${src#https://})"
+    return 0
+  done
+  rm -f "$tmp"
+  _rublock_fail "список РФ не получен (${why:-нет источников}) — $keep"
+}
+
+_rublock_rule() {  # интерфейс → RUBLOCK_RULE
+  RUBLOCK_RULE=(-i "$1" -m set --match-set "$RUBLOCK_SET" dst -m addrtype ! --dst-type LOCAL
+                -m comment --comment "$RUBLOCK_TAG" -j MARK --set-xmark "$RUBLOCK_MARK")
+}
+
+# Без «ip rule show | grep -q»: при pipefail ранний выход grep — SIGPIPE у ip
+_rublock_ip_rule_on() { [[ "$(ip rule show 2>/dev/null)" == *"fwmark ${RUBLOCK_MARK} prohibit"* ]]; }
+
+_rublock_rules_up() {
+  local dev
+  for dev in "$AWG_IF" "$WGOBF_IF"; do
+    _rublock_rule "$dev"
+    iptables -t mangle -C PREROUTING "${RUBLOCK_RULE[@]}" 2>/dev/null \
+      || iptables -t mangle -I PREROUTING 1 "${RUBLOCK_RULE[@]}" || return 1
+  done
+  _rublock_ip_rule_on || ip rule add fwmark "$RUBLOCK_MARK" prohibit priority "$RUBLOCK_PRIO" || return 1
+  ip route flush cache 2>/dev/null || true
+}
+
+_rublock_rules_down() {
+  local dev guard
+  for dev in "$AWG_IF" "$WGOBF_IF"; do
+    _rublock_rule "$dev"; guard=0
+    while (( guard++ < 32 )) && iptables -t mangle -D PREROUTING "${RUBLOCK_RULE[@]}" 2>/dev/null; do :; done
+  done
+  guard=0
+  while (( guard++ < 32 )) && ip rule del fwmark "$RUBLOCK_MARK" prohibit priority "$RUBLOCK_PRIO" 2>/dev/null; do :; done
+  return 0
+}
+
+# Правила на месте: набор, метки для ${AWG_IF} и wgobf0, правило «prohibit»
+rublock_rules_ok() {
+  local dev
+  ipset list -n "$RUBLOCK_SET" &>/dev/null || return 1
+  for dev in "$AWG_IF" "$WGOBF_IF"; do
+    _rublock_rule "$dev"
+    iptables -t mangle -C PREROUTING "${RUBLOCK_RULE[@]}" 2>/dev/null || return 1
+  done
+  _rublock_ip_rule_on
+}
+
+# Собрать набор из сохранённого списка и поставить правила.
+_rublock_apply() {
+  local d n rc=0
+  # Выключили, пока качался список, — правила обратно не ставить
+  [[ "$(_rublock_get ON)" == 1 ]] || { rublock_down; return 0; }
+  [[ -s "$RUBLOCK_DIR/ru.list" ]] || { _rublock_log "нечего применять: список РФ ещё не скачан"; return 3; }
+  d=$(mktemp -d "$RUBLOCK_DIR/.apply.XXXXXX") || return 1
+  _antiscan_parse 4 < "$RUBLOCK_DIR/ru.list" | sort -u > "$d/v4"
+  : > "$d/none"
+  if ! n=$(_antiscan_load "$RUBLOCK_SET" inet "$d/v4" "$d/none"); then
+    _rublock_log "ipset: набор не загрузился"; rc=5
+  elif ! _rublock_rules_up; then
+    _rublock_log "iptables или ip rule: правило не поставилось"; rc=5
+  else
+    _rublock_set ENTRIES "$n"
+    _rublock_log "применено: сетей РФ $n"
+  fi
+  rm -rf "$d"
+  return "$rc"
+}
+
+rublock_down() {
+  local s
+  _rublock_rules_down
+  command -v ipset &>/dev/null || return 0
+  for s in "$RUBLOCK_SET" "$RUBLOCK_SET-new"; do ipset destroy "$s" 2>/dev/null || true; done
+  ip route flush cache 2>/dev/null || true
+  return 0
+}
+
+# Точка входа службы и таймера (и awg2): apply | update | heal | off.
+rublock_run() {
+  local mode="${1:-heal}" rc=0 upd
+  mkdir -p "$RUBLOCK_DIR" && chmod 700 "$RUBLOCK_DIR"
+  exec 9>"$RUBLOCK_DIR/.lock"
+  flock -w 180 9 || { _rublock_log "$mode: занято другой операцией"; return 75; }
+  if [[ "$mode" == off || "$(_rublock_get ON)" != 1 ]]; then
+    rublock_down
+    return 0
+  fi
+  case "$mode" in
+    update) _rublock_fetch || true; _rublock_apply || rc=$? ;;
+    apply) _rublock_apply || rc=$? ;;
+    heal)
+      touch "$RUBLOCK_DIR/heal"
+      upd=$(_rublock_get UPDATED)
+      if (( $(date +%s) - ${upd:-0} > 86400 )); then
+        _rublock_fetch || true
+        _rublock_apply || rc=$?
+      elif ! rublock_rules_ok; then
+        _rublock_log "правило пропало — применяю заново"
+        _rublock_apply || rc=$?
+      fi ;;
+    *) echo "использование: ${0##*/} apply|update|heal|off" >&2; return 2 ;;
+  esac
+  return "$rc"
+}
+
+# ── Установка ─────────────────────────────────────────────
+_rublock_emit() {
+  emit_script "$RUBLOCK_SCRIPT" 'rublock_run "$@"' \
+    RUBLOCK_DIR RUBLOCK_CONF RUBLOCK_LOG RUBLOCK_SET RUBLOCK_TAG RUBLOCK_MARK RUBLOCK_PRIO \
+    RUDIRECT_SRCS RUDIRECT_MIN RUDIRECT_MINADDR RUDIRECT_MAX4 AWG_IF WGOBF_IF \
+    write_file _rublock_get _rublock_set _rublock_log _rublock_fail _antiscan_parse _antiscan_span _antiscan_load \
+    _rublock_fetch _rublock_rule _rublock_ip_rule_on _rublock_rules_up _rublock_rules_down rublock_rules_ok \
+    _rublock_apply rublock_down rublock_run || return 1
+  write_unit "$RUBLOCK_UNIT" <<EOF
+[Unit]
+Description=AWG Toolza — РФ мимо VPN: клиенты не ходят через сервер в сети России
+DefaultDependencies=no
+Wants=network-pre.target local-fs.target
+After=local-fs.target systemd-modules-load.service
+Before=network-pre.target ufw.service netfilter-persistent.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$RUBLOCK_SCRIPT apply
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  write_unit "${RUBLOCK_TIMER%.timer}.service" <<EOF
+[Unit]
+Description=AWG Toolza — РФ мимо VPN: правила на месте, список раз в сутки
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=$RUBLOCK_SCRIPT heal
+EOF
+  write_unit "$RUBLOCK_TIMER" <<'EOF'
+[Unit]
+Description=AWG Toolza — РФ мимо VPN: проверка раз в час
+
+[Timer]
+OnBootSec=120
+OnUnitActiveSec=3600
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target
+EOF
+}
+
+# Сервер в России: российские сайты и так видят российский адрес — режим не нужен
+_rublock_home_text() {
+  echo "Сервер в России: российские сайты и так видят российский адрес. «РФ мимо VPN» нужен зарубежному серверу; серверу в России — «РФ напрямую»"
+}
+
+rublock_enable() {
+  local rc=0
+  server_exists || { err "Сервер не создан"; return 1; }
+  if rudirect_on; then
+    err "Включено «РФ напрямую» — это противоположный режим: там сети России идут мимо туннеля прямо с сервера. Сначала выключи его"
+    return 1
+  fi
+  # Список сетей России — только IPv4: с IPv6 в туннеле клиенты ходили бы туда через сервер
+  if wgobf_installed && [[ "$(wgobf_get IPV6)" == 1 ]]; then
+    err "У WG + обфускатора включён IPv6 в туннеле, а «РФ мимо VPN» работает только для IPv4. Сначала выключи IPv6 (Обфускатор → Настройки)"
+    return 1
+  fi
+  need_cmds ipset:ipset flock:util-linux || return 1
+  _rublock_set ON 1
+  _rublock_emit || { _rublock_set ON 0; err "Не удалось записать службу"; return 1; }
+  info "Скачиваю и проверяю список сетей России..."
+  "$RUBLOCK_SCRIPT" update || rc=$?
+  if (( rc )); then
+    _rublock_set ON 0
+    "$RUBLOCK_SCRIPT" off &>/dev/null || true
+    case $rc in
+      3) err "Список сетей России не получен: $(_rublock_get ERROR)" ;;
+      75) err "Занято другой операцией — повтори через минуту" ;;
+      *) err "Не удалось поставить правила (код $rc) — журнал: $RUBLOCK_LOG" ;;
+    esac
+    return 1
+  fi
+  systemctl enable "$RUBLOCK_UNIT" &>/dev/null || true
+  systemctl enable --now "$RUBLOCK_TIMER" &>/dev/null || true
+  log_info "РФ мимо VPN: включено"
+  ok "РФ мимо VPN включено: $(rublock_summary)"
+  [[ "$(server_country)" == RU ]] && warn "$(_rublock_home_text)"
+  [[ -n "$(_rublock_get ERROR)" ]] && warn "$(_rublock_get ERROR)"
+  return 0
+}
+
+rublock_disable() {
+  local held=0
+  _rublock_set ON 0
+  remove_unit "$RUBLOCK_TIMER" "${RUBLOCK_TIMER%.timer}.service" "$RUBLOCK_UNIT"
+  # Замок прохода таймера: проход, уже увидевший ON=1, иначе поставил бы правила
+  # обратно после нас. Не дольше 20 с — качающий проход сам увидит ON=0
+  mkdir -p "$RUBLOCK_DIR" && chmod 700 "$RUBLOCK_DIR"
+  exec 9>"$RUBLOCK_DIR/.lock"
+  flock -w 20 9 && held=1
+  rublock_down
+  (( held )) || _rublock_log "выключение: замок занят дольше 20 с — снято без него"
+  exec 9>&-
+  log_info "РФ мимо VPN: выключено"
+  ok "Сети России снова доступны клиентам через VPN — правила и набор сняты"
+}
+
+rublock_update() {
+  rublock_on || { err "РФ мимо VPN — выключено"; return 1; }
+  _rublock_emit || return 1
+  "$RUBLOCK_SCRIPT" update || { err "Не удалось применить список — журнал: $RUBLOCK_LOG"; return 1; }
+  if [[ -n "$(_rublock_get ERROR)" ]]; then warn "$(_rublock_get ERROR)"; fi
+  ok "Список обновлён: $(rublock_summary)"
+}
+
+# Отказано пакетам в сети России с установки правил (перезагрузка сбрасывает)
+rublock_blocked() {
+  iptables-save -c -t mangle 2>/dev/null \
+    | awk -v tag="$RUBLOCK_TAG" 'index($0, "--comment " tag) && /^\[/ {
+        split(substr($1, 2), c, ":"); n += c[1] } END { printf "%.0f\n", n }'
+}
+
+rublock_summary() { echo "сетей России $(_rublock_get ENTRIES || true)"; }
+
+# ── Меню ──────────────────────────────────────────────────
+_rublock_show() {
+  local upd err
+  hdr "РФ мимо VPN"
+  echo -e "  ${D}Клиенты VPN не ходят через сервер в сети России. Российские сайты и приложения"
+  echo -e "  не видят адрес сервера и не могут сдать его как VPN — для зарубежного сервера."
+  echo -e "  Российские сервисы у клиентов через VPN сразу получат отказ — в приложении VPN"
+  echo -e "  их пускают мимо туннеля.${N}"
+  echo ""
+  if rublock_on; then
+    if rublock_rules_ok; then echo -e "  Состояние : ${G}● включено${N} — $(rublock_summary)"
+    else echo -e "  Состояние : ${Y}▲ включено, правило не на месте${N} — вернёт таймер или «Обновить список»"; fi
+    echo -e "  Отказано  : ${W}$(rublock_blocked)${N} ${D}пакетов в сети России (сбрасывается при перезагрузке)${N}"
+    [[ "$(server_country)" == RU ]] && echo -e "  ${Y}▲ $(_rublock_home_text)${N}"
+  else
+    echo -e "  Состояние : ${D}○ выключено${N}"
+    rudirect_on && echo -e "  ${D}Сейчас включено «РФ напрямую» — противоположный режим${N}"
+  fi
+  upd=$(_rublock_get UPDATED)
+  [[ -n "$upd" ]] && echo -e "  Список    : обновлён $(date -d "@$upd" '+%d.%m.%Y %H:%M' 2>/dev/null)"
+  err=$(_rublock_get ERROR)
+  [[ -n "$err" ]] && echo -e "  ${Y}▲ $err${N}"
+  return 0
+}
+
+do_rublock_menu() {
+  local c
+  while true; do
+    echo ""
+    _rublock_show
+    echo ""
+    if rublock_on; then echo -e "  ${C}1)${N} Выключить"; else echo -e "  ${C}1)${N} Включить"; fi
+    echo -e "  ${C}2)${N} Обновить список сейчас"
+    echo -e "  ${W}0)${N} ← Назад"
+    read_choice c "${C}  Выбор [0-2]: ${N}" 0 2 0
+    case "$c" in
+      1) if rublock_on; then rublock_disable
+         else
+           echo -e "  ${Y}Российские сайты и приложения у клиентов через VPN перестанут открываться —"
+           echo -e "  в приложении VPN их надо пустить мимо туннеля.${N}"
+           ask_yes "  Включить? [y/N]: " n && { rublock_enable || true; }
+         fi ;;
+      2) rublock_update || true ;;
+      0) return 0 ;;
+    esac
+    pause
+  done
+}
+
+# Таймер молчит дольше трёх часов (сброшен, заглох) — перезапустить
+rublock_watchdog() {
+  local age
+  rublock_on || return 0
+  [[ -f "$RUBLOCK_DIR/heal" ]] || return 0
+  age=$(( $(date +%s) - $(stat -c %Y "$RUBLOCK_DIR/heal" 2>/dev/null || echo 0) ))
+  (( age < 10800 )) && return 0
+  touch "$RUBLOCK_DIR/heal"
+  timer_heal "$RUBLOCK_TIMER"
+  systemctl start --no-block "${RUBLOCK_TIMER%.timer}.service" &>/dev/null || true
+}
+
+rublock_remove() {
+  remove_unit "$RUBLOCK_TIMER" "${RUBLOCK_TIMER%.timer}.service" "$RUBLOCK_UNIT"
+  rublock_down
+  rm -rf "$RUBLOCK_DIR" "$RUBLOCK_SCRIPT" "$RUBLOCK_LOG"
+}
+
+# ═════ smtpblock ═════
+# Почта: клиенты VPN (${AWG_IF} и WG + обфускатор) не открывают соединения на
+# порт 25 — SMTP между почтовыми серверами. Через сервер не уйдёт спам, и
+# хостер не заблокирует сервер за рассылку. Почтовые приложения отправляют
+# письма через 465 и 587 — они работают как раньше. Соединения к адресам самого
+# сервера и свой трафик сервера не трогаются.
+#
+# Как устроено: DROP в mangle PREROUTING по входящему интерфейсу — раньше
+# FORWARD, где PostUp сервера ставит свой ACCEPT первым (см. dns.sh). Правило
+# на wgobf0 стоит и без интерфейса. Служба ставит правила при загрузке (раньше
+# UFW и netfilter-persistent), таймер раз в час возвращает, если их сбросили.
+
+smtpblock_on() { [[ -f "$SMTPBLOCK_FLAG" ]]; }
+
+_smtpblock_rule() {  # интерфейс → SMTPBLOCK_RULE
+  SMTPBLOCK_RULE=(-i "$1" -p tcp --dport 25 -m addrtype ! --dst-type LOCAL
+                  -m comment --comment "$SMTPBLOCK_TAG" -j DROP)
+}
+
+# Правила на месте (IPv4: у клиентов внутри туннеля только он)
+smtpblock_rules_ok() {
+  local dev
+  for dev in "$AWG_IF" "$WGOBF_IF"; do
+    _smtpblock_rule "$dev"
+    iptables -t mangle -C PREROUTING "${SMTPBLOCK_RULE[@]}" 2>/dev/null || return 1
+  done
+}
+
+# IPv6 — тем же правилом, если ядро умеет: появится у клиентов адрес IPv6 —
+# порт 25 и по нему закрыт. Не вышло — не ошибка, IPv6 у клиентов нет.
+smtpblock_up() {
+  local dev
+  for dev in "$AWG_IF" "$WGOBF_IF"; do
+    _smtpblock_rule "$dev"
+    iptables -t mangle -C PREROUTING "${SMTPBLOCK_RULE[@]}" 2>/dev/null \
+      || iptables -t mangle -I PREROUTING 1 "${SMTPBLOCK_RULE[@]}" || return 1
+    if command -v ip6tables &>/dev/null; then
+      ip6tables -t mangle -C PREROUTING "${SMTPBLOCK_RULE[@]}" 2>/dev/null \
+        || ip6tables -t mangle -I PREROUTING 1 "${SMTPBLOCK_RULE[@]}" 2>/dev/null || true
+    fi
+  done
+}
+
+smtpblock_down() {
+  local dev t guard
+  for dev in "$AWG_IF" "$WGOBF_IF"; do
+    _smtpblock_rule "$dev"
+    for t in iptables ip6tables; do
+      command -v "$t" &>/dev/null || continue
+      guard=0
+      while (( guard++ < 32 )) && "$t" -t mangle -D PREROUTING "${SMTPBLOCK_RULE[@]}" 2>/dev/null; do :; done
+    done
+  done
+  return 0
+}
+
+# Точка входа службы и таймера: apply | heal | off. Выключено — правил нет.
+smtpblock_run() {
+  case "${1:-heal}" in
+    off) smtpblock_down ;;
+    apply) if smtpblock_on; then smtpblock_up; else smtpblock_down; fi ;;
+    heal)
+      [[ -d "${SMTPBLOCK_FLAG%/*}" ]] && touch "${SMTPBLOCK_FLAG%/*}/.smtpblock-heal" 2>/dev/null
+      if ! smtpblock_on; then smtpblock_down
+      elif ! smtpblock_rules_ok; then smtpblock_up; fi ;;
+    *) echo "использование: ${0##*/} apply|heal|off" >&2; return 2 ;;
+  esac
+}
+
+# Отбито соединений на порт 25 с установки правил (перезагрузка сбрасывает)
+smtpblock_dropped() {
+  { iptables-save -c -t mangle 2>/dev/null; ip6tables-save -c -t mangle 2>/dev/null; } \
+    | awk -v tag="$SMTPBLOCK_TAG" 'index($0, "--comment " tag) && /^\[/ {
+        split(substr($1, 2), c, ":"); n += c[1] } END { printf "%.0f\n", n }'
+}
+
+# ── Установка ─────────────────────────────────────────────
+_smtpblock_emit() {
+  emit_script "$SMTPBLOCK_SCRIPT" 'smtpblock_run "$@"' SMTPBLOCK_FLAG SMTPBLOCK_TAG AWG_IF WGOBF_IF \
+    smtpblock_on _smtpblock_rule smtpblock_rules_ok smtpblock_up smtpblock_down smtpblock_run || return 1
+  write_unit "$SMTPBLOCK_UNIT" <<EOF
+[Unit]
+Description=AWG Toolza — почта: клиенты VPN не отправляют через сервер на порт 25
+DefaultDependencies=no
+Wants=network-pre.target local-fs.target
+After=local-fs.target systemd-modules-load.service
+Before=network-pre.target ufw.service netfilter-persistent.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$SMTPBLOCK_SCRIPT apply
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  write_unit "${SMTPBLOCK_TIMER%.timer}.service" <<EOF
+[Unit]
+Description=AWG Toolza — почта: правила на месте
+
+[Service]
+Type=oneshot
+ExecStart=$SMTPBLOCK_SCRIPT heal
+EOF
+  write_unit "$SMTPBLOCK_TIMER" <<'EOF'
+[Unit]
+Description=AWG Toolza — почта: проверка правил раз в час
+
+[Timer]
+OnBootSec=120
+OnUnitActiveSec=3600
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target
+EOF
+}
+
+smtpblock_enable() {
+  mkdir -p "${SMTPBLOCK_FLAG%/*}"
+  date +%s | write_file "$SMTPBLOCK_FLAG" 600
+  _smtpblock_emit || { rm -f "$SMTPBLOCK_FLAG"; err "Не удалось записать службу"; return 1; }
+  if ! "$SMTPBLOCK_SCRIPT" apply || ! smtpblock_rules_ok; then
+    rm -f "$SMTPBLOCK_FLAG"
+    "$SMTPBLOCK_SCRIPT" off &>/dev/null || true
+    err "Правила не поставились — iptables: $(iptables -V 2>/dev/null || echo нет)"
+    return 1
+  fi
+  systemctl enable "$SMTPBLOCK_UNIT" &>/dev/null || true
+  systemctl enable --now "$SMTPBLOCK_TIMER" &>/dev/null || true
+  log_info "почта (порт 25): закрыта для клиентов"
+  ok "Порт 25 закрыт для клиентов VPN: спам через сервер не уйдёт. Почтовые приложения работают через 465 и 587"
+}
+
+smtpblock_disable() {
+  rm -f "$SMTPBLOCK_FLAG"
+  remove_unit "$SMTPBLOCK_TIMER" "${SMTPBLOCK_TIMER%.timer}.service" "$SMTPBLOCK_UNIT"
+  smtpblock_down
+  log_info "почта (порт 25): открыта для клиентов"
+  ok "Порт 25 снова открыт для клиентов VPN"
+}
+
+smtpblock_status() {
+  if ! smtpblock_on; then echo -e "  Состояние : ${D}○ выключено — клиенты могут слать почту на порт 25${N}"
+  elif smtpblock_rules_ok; then echo -e "  Состояние : ${G}● порт 25 закрыт для клиентов${N}"
+  else echo -e "  Состояние : ${Y}▲ включено, правила не на месте${N} — вернёт таймер или «Выключить» и «Включить»"; fi
+  smtpblock_on && echo -e "  Отбито    : ${W}$(smtpblock_dropped)${N} ${D}попыток на порт 25 (сбрасывается при перезагрузке)${N}"
+  return 0
+}
+
+do_smtpblock_menu() {
+  local c
+  while true; do
+    echo ""
+    hdr "Почта: порт 25"
+    echo -e "  ${D}Клиенты VPN не отправляют почту через сервер на порт 25 — спам с сервера не уйдёт,"
+    echo -e "  хостер не заблокирует сервер. Почтовые приложения шлют через 465 и 587 — работают.${N}"
+    echo ""
+    smtpblock_status
+    echo ""
+    if smtpblock_on; then echo -e "  ${C}1)${N} Открыть порт 25"; else echo -e "  ${C}1)${N} Закрыть порт 25"; fi
+    echo -e "  ${W}0)${N} ← Назад"
+    read_choice c "${C}  Выбор [0-1]: ${N}" 0 1 0
+    case "$c" in
+      1) if smtpblock_on; then smtpblock_disable; else smtpblock_enable || true; fi ;;
+      0) return 0 ;;
+    esac
+    pause
+  done
+}
+
+# Таймер молчит дольше трёх часов (сброшен, заглох) — перезапустить
+smtpblock_watchdog() {
+  local f="${SMTPBLOCK_FLAG%/*}/.smtpblock-heal" age
+  smtpblock_on || return 0
+  [[ -f "$f" ]] || return 0
+  age=$(( $(date +%s) - $(stat -c %Y "$f" 2>/dev/null || echo 0) ))
+  (( age < 10800 )) && return 0
+  touch "$f"
+  timer_heal "$SMTPBLOCK_TIMER"
+  systemctl start --no-block "${SMTPBLOCK_TIMER%.timer}.service" &>/dev/null || true
+}
+
+smtpblock_remove() {
+  remove_unit "$SMTPBLOCK_TIMER" "${SMTPBLOCK_TIMER%.timer}.service" "$SMTPBLOCK_UNIT"
+  smtpblock_down
+  rm -f "$SMTPBLOCK_FLAG" "${SMTPBLOCK_FLAG%/*}/.smtpblock-heal" "$SMTPBLOCK_SCRIPT"
+}
+
 # ═════ rudirect ═════
 # РФ напрямую для всех туннелей: клиенты, уведённые в туннель (WARP, Xray,
 # tun2socks, exit-ноды), ходят к сетям России мимо него — прямо с сервера.
@@ -13350,7 +15875,7 @@ rudirect_abroad() {  # → код страны, если сервер не в Р
   [[ -n "$c" && "$c" != RU ]] && echo "$c"
 }
 _rud_abroad_text() {  # код страны
-  echo "Сервер не в России ($1): российские сайты и приложения увидят адрес сервера, к которому подключаются клиенты, — зарубежные адреса блокируют как раз за это. «РФ напрямую» — для сервера в России"
+  echo "Сервер не в России ($1): российские сайты и приложения увидят адрес сервера, к которому подключаются клиенты, — зарубежные адреса блокируют как раз за это. «РФ напрямую» — для сервера в России; зарубежному — «РФ мимо VPN» (Сервер)"
 }
 _rud_tg_nets() { tr ' ' '\n' <<< "$RUDIRECT_TG_NETS" | _antiscan_parse 4; }
 
@@ -13602,6 +16127,10 @@ EOF
 rudirect_enable() {
   local rc=0 cc
   server_exists || { err "Сервер не создан"; return 1; }
+  if rublock_on; then
+    err "Включено «РФ мимо VPN» — это противоположный режим: там клиентам отказано в сетях России. Сначала выключи его (Сервер → РФ мимо VPN)"
+    return 1
+  fi
   need_cmds ipset:ipset flock:util-linux || return 1
   _rud_set ON 1
   _rudirect_emit || { err "Не удалось записать службу"; return 1; }
@@ -13970,7 +16499,7 @@ _tunfail_emit() {
   emit_script "$TUNFAIL_SCRIPT" 'tunfail_guard_run' WARP_PEERS XRAY_PEERS EXITS_PEERS TUNFAIL_NAMES \
     "${RT_FUNCS[@]}" _tunfail_table tunfail_label _tunfail_log _tunfail_rule_tables _tunfail_is_exit_table \
     _tunfail_other_live _tunfail_hold tunfail_guard_run || return 1
-  # Один юнит: при загрузке (сразу за $AWG_IF — раньше туннелей) и от таймера
+  # Один юнит: при загрузке (сразу за ${AWG_IF} — раньше туннелей) и от таймера
   write_unit "$TUNFAIL_UNIT" <<EOF
 [Unit]
 Description=AWG Toolza — если туннель упал: клиенты туннелей в режиме «блокировать» не уходят напрямую
@@ -14127,7 +16656,7 @@ tunnels_remove_all() {
   tunfail_remove
   tunnels_panic_reset quiet
   rudirect_remove
-  for n in $(exits_nodes); do systemctl disable --now "awg-quick@awg-exit-$n" &>/dev/null || true; done
+  for n in $(exits_nodes); do systemctl disable --now "${awg_quick}@awg-exit-$n" &>/dev/null || true; done
   remove_unit awg-warp.service awg-usque.service awg-warp-healthcheck.timer awg-warp-healthcheck.service \
     "$XRAY_ROUTING_UNIT" "$XRAY_TUN_UNIT" "$XRAY_UNIT" awg-xray-rugeo.timer awg-xray-rugeo.service \
     "$T2S_UNIT" "$EXITS_UNIT" "$EXITS_HEALTH_TIMER" "$EXITS_HEALTH_UNIT" awg-dns-persist.service awg-dns-healthcheck.timer awg-dns-healthcheck.service
@@ -14149,11 +16678,11 @@ tunnels_remove_all() {
 # Файлы, которые кладёт «make install» amneziawg-tools.
 _tools_files() {
   local d
-  for d in /usr/bin /usr/local/bin; do echo "$d/awg" "$d/awg-quick"; done
+  for d in /usr/bin /usr/local/bin; do echo "$d/${awg}" "$d/${awg_quick}"; done
   echo /usr/share/man/man8/awg.8 /usr/share/man/man8/awg-quick.8 \
-       /usr/share/bash-completion/completions/awg /usr/share/bash-completion/completions/awg-quick \
-       /lib/systemd/system/awg-quick@.service /lib/systemd/system/awg-quick.target \
-       /usr/lib/systemd/system/awg-quick@.service /usr/lib/systemd/system/awg-quick.target
+       /usr/share/bash-completion/completions/${awg} /usr/share/bash-completion/completions/${awg_quick} \
+       /lib/systemd/system/${awg_quick}@.service /lib/systemd/system/${awg_quick}.target \
+       /usr/lib/systemd/system/${awg_quick}@.service /usr/lib/systemd/system/${awg_quick}.target
 }
 
 # Распакованные архивы Тулзы (с awg2.sh и awg_bot): из них «Установить бота»
@@ -14176,7 +16705,7 @@ do_uninstall() {
   hdr "Удаление AWG Toolza"
   warn "Будет удалено:"
   echo -e "  ${R}—${N} сервер ${AWG_IF}, его клиенты и автозапуск"
-  echo -e "  ${R}—${N} модуль ядра (DKMS) и утилиты awg / ${awg_quick}"
+  echo -e "  ${R}—${N} модуль ядра (DKMS) и утилиты awg / awg-quick"
   echo -e "  ${R}—${N} туннели: WARP, Xray, tun2socks, exit-ноды, каскад, шифрованный DNS"
   echo -e "  ${R}—${N} таймер сроков клиентов, правила UFW с меткой AmneziaWG"
   bot_installed && echo -e "  ${R}—${N} Telegram-бот ${D}(спрошу отдельно)${N}"
@@ -14224,7 +16753,7 @@ uninstall_all() {
   fi
 
   server_exists && do_backup
-  ${awg_quick} down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
+  awg-quick down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
   expire_remove
   systemctl disable ${awg_quick}@${AWG_IF} &>/dev/null || true
   rm -rf "$AUTOSTART_DROPIN"
@@ -14234,6 +16763,7 @@ uninstall_all() {
   info "Туннели..."
   tunnels_remove_all
   info "Модуль ядра и утилиты..."
+  kfix_remove
   if command -v dkms &>/dev/null; then
     for v in $(dkms status "$MOD_NAME" 2>/dev/null | sed -n "s#^$MOD_NAME/\([^,:]*\).*#\1#p" | sort -u); do
       dkms remove -m "$MOD_NAME" -v "$v" --all &>/dev/null || true
@@ -14256,10 +16786,12 @@ uninstall_all() {
   if web_installed; then info "Веб-панель оставлена — сервера AWG в ней больше нет"; web_vpn_changed; fi
   # Антисканер и «VK и Max мимо VPN» работают через свои скрипты и без awg2,
   # но управлять ими без awg2 нечем — уходят вместе со скриптом, иначе остаются
-  if [[ "$del_self" == y ]]; then antiscan_remove; vkblock_remove
+  if [[ "$del_self" == y ]]; then antiscan_remove; vkblock_remove; rublock_remove; smtpblock_remove
   else
     if antiscan_on; then info "Антисканер оставлен и продолжит работать"; fi
     if vkblock_on; then info "VK и Max мимо VPN оставлено и продолжит работать"; fi
+    if rublock_on; then info "РФ мимо VPN оставлено и продолжит работать"; fi
+    if smtpblock_on; then info "Порт 25 для клиентов остаётся закрытым"; fi
   fi
   if [[ "$del_bot" == y ]]; then
     bot_uninstall quiet
@@ -14510,10 +17042,12 @@ diag_route() {  # клиент адрес
       kind=blocked note="клиент заблокирован (срок или лимит трафика) — его трафик не идёт никуда"
     elif vkblock_on && ipset test "$VKBLOCK_SET" "$ip" &>/dev/null; then
       kind=drop note="сеть VK — отбрасывается («VK и Max мимо VPN»)"
+    elif rublock_on && ipset test "$RUBLOCK_SET" "$ip" &>/dev/null; then
+      kind=drop note="сеть России — клиенту отказ («РФ мимо VPN»): её пускают мимо туннеля"
     else
       rudirect_on && ipset test "$RUDIRECT_SET" "$ip" &>/dev/null && mark="${RUDIRECT_MARK%%/*}"
       if ! ip link show "$AWG_IF" &>/dev/null; then
-        kind=none note="$AWG_IF не поднят — проверить маршрут нельзя"
+        kind=none note="${AWG_IF} не поднят — проверить маршрут нельзя"
       elif ! out=$(ip -4 route get "$ip" from "$cip" iif "$AWG_IF" ${mark:+mark "$mark"} 2>&1); then
         if [[ "$(cat "$DIAG_FWD" 2>/dev/null)" == 0 ]]; then
           kind=none note="пересылка пакетов на сервере выключена (ip_forward) — «Сервер → Починить»"
@@ -14615,8 +17149,10 @@ do_server_menu() {
     echo -e "  ${C}9)${N} Антисканер ${D}— $(antiscan_on && echo "включён" || echo "сети сканеров РКН")${N}"
     echo -e "  ${C}10)${N} Перенос из Amnezia ${D}— сервер из Docker-контейнера, клиенты без перевыдачи${N}"
     echo -e "  ${C}11)${N} VK и Max мимо VPN ${D}— $(vkblock_on && echo "включено" || echo "клиенты VPN не ходят в сети VK")${N}"
+    echo -e "  ${C}12)${N} РФ мимо VPN ${D}— $(rublock_on && echo "включено" || echo "клиенты VPN не ходят в сети России")${N}"
+    echo -e "  ${C}13)${N} Почта: порт 25 ${D}— $(smtpblock_on && echo "закрыт для клиентов" || echo "открыт для клиентов")${N}"
     echo -e "  ${W}0)${N} ← Назад"
-    read_choice c "${C}  Выбор [0-11]: ${N}" 0 11 0
+    read_choice c "${C}  Выбор [0-13]: ${N}" 0 13 0
     case "$c" in
       1) do_install || true ;;
       2) do_create_server || true ;;
@@ -14629,6 +17165,8 @@ do_server_menu() {
       9) do_antiscan_menu || true; continue ;;
       10) do_amnezia_menu || true ;;
       11) do_vkblock_menu || true; continue ;;
+      12) do_rublock_menu || true; continue ;;
+      13) do_smtpblock_menu || true; continue ;;
       0) return 0 ;;
     esac
     pause
@@ -14642,11 +17180,13 @@ do_backup_menu() {
     hdr "Бэкапы ${D}($BACKUP_DIR)${N}"
     echo -e "  ${C}1)${N} Создать бэкап"
     echo -e "  ${C}2)${N} Восстановить"
+    echo -e "  ${C}3)${N} Пароль бэкапов ${D}— $(backup_key_on && echo "задан" || echo "файлы с сервера без шифрования")${N}"
     echo -e "  ${W}0)${N} ← Назад"
-    read_choice c "${C}  Выбор [0-2]: ${N}" 0 2 0
+    read_choice c "${C}  Выбор [0-3]: ${N}" 0 3 0
     case "$c" in
       1) do_backup || true ;;
       2) do_restore || true ;;
+      3) do_backup_key || true ;;
       0) return 0 ;;
     esac
     pause
@@ -14737,7 +17277,17 @@ _api_usage() { err "Использование: awg2 api $*"; return 2; }
 
 # stdin читается только командами, которым он нужен: иначе вызов из
 # скрипта с открытым, но пустым stdin ждал бы его конца вечно.
-_api_wants_stdin() { [[ "$1 ${2:-}" == "exits add" || "$1 ${2:-}" == "warp import" ]]; }
+_api_wants_stdin() {
+  case "$1 ${2:-}" in
+    "exits add"|"warp import") return 0 ;;
+    # Пароль бэкапа — только когда его явно передают словом «pass»
+    "backup inspect"|"backup restore") [[ " ${*:3} " == *" pass "* ]] ;;
+    "backup key") [[ "${3:-}" == set ]] ;;
+    # Адрес подписки — секрет: через stdin, не в аргументах (их видно в ps)
+    "xray sub") [[ "${3:-}" == set ]] ;;
+    *) return 1 ;;
+  esac
+}
 _api_stdin() {
   (( API_STDIN_READ )) && return 0
   API_STDIN_READ=1
@@ -14796,6 +17346,10 @@ _api_status() {
     _kv components.tools_update "$(tools_update_available)"
     _kv components.reboot "$(reboot_reason)"
     _kv components.kernel_gap "$(kernel_gap_line)"
+    _kv components.kernel_new "$(kernel_ready_new)"
+    _kv components.kernel_auto:b "$(_b kfix_on)"
+    _kv components.kernel_fix "$(kfix_failed && echo fail)"
+    _kv components.kernel_fix_why "$(kfix_failed && _kfix_get WHY)"
     _kv server.exists:b "$(_b server_exists)"
     if server_exists; then
       _kv server.up:b "$(_b iface_up)"
@@ -14923,6 +17477,8 @@ _api_module() {
         _kv module_latest "$(upstream_latest mod)"; _kv tools_latest "$(upstream_latest tools)"
         _kv reboot "$(reboot_reason)"; _kv secure_boot:b "$(_b secure_boot_on)"
         _kv kernel_gap "$(kernel_gap_line)"
+        _kv kernel_new "$(kernel_ready_new)"; _kv kernel_auto:b "$(_b kfix_on)"
+        _kv kernel_fix "$(kfix_failed && echo fail)"; _kv kernel_fix_why "$(kfix_failed && _kfix_get WHY)"
         _kv backups:n "$(mod_backups | grep -c . || true)"
       } | api_obj
       components_report ;;
@@ -14943,13 +17499,15 @@ _api_module() {
     all) components_update_flow ;;
     reload) mod_reload ;;
     rebuild) mod_rebuild_all ;;
+    # Таймер: ядро без модуля — заголовки и сборка (force — без паузы после неудачи)
+    autofix) mod_autofix "${1:-}" ;;
     backups)
       while IFS= read -r f; do printf '%s\t%s\t%s\n' "$f" "${f##*/}" "$(stat -c %Y "$f")"; done < <(mod_backups) \
         | api_rows path name time:n ;;
     rollback)
       [[ -n "${1:-}" ]] || { _api_usage "module rollback ФАЙЛ"; return; }
       mod_rollback "$1" ;;
-    *) _api_usage "module report|check|tags|update [ТЕГ] [force]|tools [force]|all|reload|rebuild|backups|rollback ФАЙЛ" ;;
+    *) _api_usage "module report|check|tags|update [ТЕГ] [force]|tools [force]|all|reload|rebuild|autofix [force]|backups|rollback ФАЙЛ" ;;
   esac
 }
 
@@ -15181,18 +17739,43 @@ _api_backup() {
           "$(stat -c %Y "$p")" "$(du -sb "$p" 2>/dev/null | cut -f1)"
       done < <(_restore_list) | api_rows path name full:b time:n size:n ;;
     inspect)
-      [[ -n "${1:-}" ]] || { _api_usage "backup inspect ПУТЬ"; return; }
-      _restore_prepare "$1" || return 1
-      { _kv clients:n "$(find "$RESTORE_SRC" -maxdepth 1 -name '*_awg[23].conf' | grep -c . || true)"
+      [[ -n "${1:-}" ]] || { _api_usage "backup inspect ПУТЬ [pass] (pass — пароль в stdin)"; return; }
+      _api_backup_pass "$@"
+      _restore_prepare "$1" || return $?
+      { _kv encrypted:b "$(_b backup_encrypted "$1")"
+        _kv clients:n "$(find "$RESTORE_SRC" -maxdepth 1 -name '*_awg[23].conf' | grep -c . || true)"
         _kv wgobf:b "$(_b test -d "$RESTORE_SRC/wgobf/etc")"
         _kv tunnels:b "$(_b test -f "$RESTORE_SRC/tunnels.tar.gz")"
         _kv warp:b "$(_b test -d "$RESTORE_SRC/warp")"
         _kv meta:f "$RESTORE_SRC/backup_meta.txt"; } | api_obj ;;
     restore)
-      [[ -n "${1:-}" ]] || { _api_usage "backup restore ПУТЬ [wgobf] [tunnels]"; return; }
+      [[ -n "${1:-}" ]] || { _api_usage "backup restore ПУТЬ [wgobf] [tunnels] [pass] (pass — пароль в stdin)"; return; }
+      _api_backup_pass "$@"
       backup_restore "$@" ;;
-    *) _api_usage "backup create [auto [ХРАНИТЬ]]|list|inspect ПУТЬ|restore ПУТЬ [wgobf] [tunnels]" ;;
+    pack)
+      [[ -n "${1:-}" ]] || { _api_usage "backup pack ПУТЬ"; return; }
+      backup_pack "$1" || return 1
+      { _kv path "$PACK_PATH"; _kv name "${PACK_PATH##*/}"; _kv size:n "$(stat -c %s "$PACK_PATH")"
+        _kv encrypted:b "$PACK_ENC"; } | api_obj ;;
+    key)
+      case "${1:-}" in
+        ""|status) { _kv set:b "$(_b backup_key_on)"; _kv iter:n "$BACKUP_ENC_ITER"; } | api_obj ;;
+        set) _api_stdin; backup_key_set < "$API_IN" ;;
+        clear) backup_key_clear ;;
+        *) _api_usage "backup key [status]|set (пароль — stdin)|clear" ;;
+      esac ;;
+    *) _api_usage "backup create [auto [ХРАНИТЬ]]|list|inspect ПУТЬ [pass]|restore ПУТЬ [wgobf] [tunnels] [pass]|pack ПУТЬ|key [status|set|clear]" ;;
   esac
+}
+
+# Пароль к зашифрованному бэкапу — первой строкой stdin, если среди слов
+# команды есть «pass» (без него stdin не читается: вызов из скрипта с
+# открытым stdin ждал бы его конца)
+_api_backup_pass() {  # слова команды
+  [[ " ${*:2} " == *" pass "* ]] || return 0
+  _api_stdin
+  [[ -s "$API_IN" ]] && RESTORE_PASS="$API_IN"
+  return 0
 }
 
 # ── Туннели ───────────────────────────────────────────────
@@ -15259,7 +17842,11 @@ _api_warp() {
         _kv hs:n "$(if [[ "$be" == wg ]]; then _n awk 'NR == 1 {print $2}' < <("$(warp_tool)" show "$WARP_IF" latest-handshakes 2>/dev/null); else echo 0; fi)"
         _kv rx:n "$(_n cat "/sys/class/net/$WARP_IF/statistics/rx_bytes")"
         _kv tx:n "$(_n cat "/sys/class/net/$WARP_IF/statistics/tx_bytes")"
-        _kv scout "$([[ -x "$WARPSCOUT_BIN" ]] && _warpscout_version)"; } | api_obj
+        _kv scout "$([[ -x "$WARPSCOUT_BIN" ]] && _warpscout_version)"
+        # Обфускация AmneziaWG в профиле (wg), автопилот и страна поиска узла
+        _kv obfs "$([[ "$be" == wg ]] && warp_obfs_line)"
+        _kv autopilot:b "$(_b test -f "$WARP_AUTOPILOT")"
+        _kv country "$(cat "$WARP_SCOUT_COUNTRY" 2>/dev/null)"; } | api_obj
       warp_status ;;
     install) if [[ "$be" == wg ]]; then warp_wg_install; else warp_usque_install; fi ;;
     up) warp_up ;;
@@ -15289,12 +17876,14 @@ _api_warp() {
       [[ -s "$API_IN" ]] || { err "Профиль wgcf-profile.conf передаётся через stdin"; return 1; }
       warp_import < "$API_IN" ;;
     endpoint) warp_endpoint_best "${1:-}" ;;
+    obfs) warp_obfs_find "${1:-auto}" ;;
+    autopilot) warp_autopilot "${1:-}" ;;
     scout-update) warpscout_update ;;
     backend)
       [[ "${1:-}" =~ ^(wg|usque)$ ]] || { _api_usage "warp backend wg|usque"; return; }
       warp_set_backend "$1" ;;
     remove) warp_uninstall ;;
-    *) _api_usage "warp status|install|up|down|restart|probe [ping]|health on|off|license КЛЮЧ|import (stdin)|endpoint [СТРАНА]|scout-update|backend wg|usque|remove" ;;
+    *) _api_usage "warp status|install|up|down|restart|probe [ping]|health on|off|license КЛЮЧ|import (stdin)|endpoint [СТРАНА|auto]|obfs [СТРАНА|auto]|autopilot on|off|scout-update|backend wg|usque|remove" ;;
   esac
 }
 
@@ -15309,11 +17898,13 @@ _api_xray() {
         _kv tags:j "$(xray_tags | py json-list)"
         _kv balancer "$(xray_installed && py xray-balancer-get "$XRAY_CONF" 2>/dev/null || echo off)"
         _kv main "$(xray_installed && py xray-main-get "$XRAY_CONF" 2>/dev/null)"
+        _kv obs:j "$(xray_installed && py xray-observatory-get "$XRAY_CONF" 2>/dev/null || echo '{}')"
         _kv per_client:b "$(xray_installed && _b xray_tun_supported || echo 0)"
         _kv clients:j "$(xray_client_outs | py json-rows name ip out)"
         # Выходы для карточек: протокол, защита, транспорт, адрес
-        _kv outs:j "$({ xray_installed && py xray-outs "$XRAY_CONF" 2>/dev/null; } | py json-rows tag proto sec net host port:n)"
-        _kv ru:b "$(_b xray_ru_on)"; _kv fail "$(xray_fail)"; } | api_obj
+        _kv outs:j "$({ xray_installed && py xray-outs "$XRAY_CONF" "$XRAY_SUB_LIST" 2>/dev/null; } \
+                      | py json-rows tag proto sec net host port:n name)"
+        _kv ru:b "$(_b xray_ru_on)"; _kv fail "$(xray_fail)"; _kv sub:b "$(_b xray_sub_on)"; } | api_obj
       xray_status ;;
     # Трафик через выход работающего Xray (бот: выход отвалился на ходу).
     # up — Xray и маршруты клиентов работают; ok — ответ через SOCKS Xray
@@ -15334,6 +17925,16 @@ _api_xray() {
         || { _api_usage "xray balancer random|roundRobin|leastPing|leastLoad|off"; return; }
       xray_installed || { err "Xray не установлен"; return 1; }
       xray_balancer "$1" ;;
+    # Observatory: url|interval|concurrency — только при leastPing/leastLoad
+    observatory)
+      xray_installed || { err "Xray не установлен"; return 1; }
+      case "${1:-}" in
+        ""|get) { _kv obs:j "$(py xray-observatory-get "$XRAY_CONF")"; } | api_obj ;;
+        url|interval|concurrency)
+          [[ -n "${2:-}" ]] || { _api_usage "xray observatory url|interval|concurrency ЗНАЧЕНИЕ"; return; }
+          xray_observatory "$1" "$2" ;;
+        *) _api_usage "xray observatory get|url URL|interval 10s|15s|30s|1m|2m|concurrency on|off" ;;
+      esac ;;
     main)
       [[ -n "${1:-}" ]] || { _api_usage "xray main ТЕГ"; return; }
       xray_main_set "$1" ;;
@@ -15347,10 +17948,37 @@ _api_xray() {
       [[ "${1:-}" =~ ^(on|off)$ ]] || { _api_usage "xray ru on|off"; return; }
       xray_ru_set "$1" ;;
     ru-update) xray_ru_update ;;
+    sub) _api_xray_sub "$@" ;;
     diag) xray_diagnose ;;
     fix) xray_fix ;;
     remove) xray_uninstall ;;
-    *) _api_usage "xray status|probe|install|add ССЫЛКА|del ТЕГ|balancer СТРАТЕГИЯ|main ТЕГ|client ИМЯ ТЕГ|default|up|down|restart|ru on|off|ru-update|diag|fix|remove" ;;
+    *) _api_usage "xray status|probe|install|add ССЫЛКА|del ТЕГ|balancer СТРАТЕГИЯ|observatory …|main ТЕГ|client ИМЯ ТЕГ|default|up|down|restart|ru on|off|ru-update|sub …|diag|fix|remove" ;;
+  esac
+}
+
+# Подписка Xray. set — адрес первой строкой stdin; insecure — согласие на http
+_api_xray_sub() {
+  local a="${1:-status}" url=""
+  shift || true
+  case "$a" in
+    status)
+      local upd every; upd=$(_xsub_num UPDATED); every=$(xray_sub_every)
+      { _kv set:b "$(_b xray_sub_on)"; _kv site "$(xray_sub_on && xray_sub_site)"
+        _kv insecure:b "$( [[ "$(_xsub_get INSECURE)" == 1 ]] && echo 1 || echo 0)"
+        _kv title "$(_xsub_get TITLE)"; _kv count:n "$(_xsub_num COUNT)"; _kv skipped:n "$(_xsub_num SKIPPED)"
+        _kv updated:n "$upd"; _kv checked:n "$(_xsub_num CHECKED)"; _kv error "$(_xsub_get ERROR)"
+        _kv every:n "$every"; _kv next:n "$( (( upd )) && echo $(( upd + every * 3600 )) || echo 0)"
+        _kv up:n "$(_xsub_num UP)"; _kv down:n "$(_xsub_num DOWN)"; _kv total:n "$(_xsub_num TOTAL)"
+        _kv expire:n "$(_xsub_num EXPIRE)"; } | api_obj ;;
+    set)
+      _api_stdin
+      IFS= read -r url < "$API_IN" || true
+      url="${url%$'\r'}"; url="${url#"${url%%[![:space:]]*}"}"; url="${url%"${url##*[![:space:]]}"}"
+      [[ -n "$url" ]] || { err "Адрес подписки передаётся первой строкой stdin"; return 1; }
+      xray_sub_set "$url" "${1:-}" ;;
+    update) xray_sub_update "${1:-}" ;;
+    off) xray_sub_off ;;
+    *) _api_usage "xray sub [status]|set [insecure] (адрес — stdin)|update|off" ;;
   esac
 }
 
@@ -15523,11 +18151,12 @@ _api_dns() {
 }
 
 _api_wgobf() {
-  local a="${1:-}" name dir f dump now pub ip hs rx tx u=""
+  local a="${1:-}" name dir f dump now pub ip hs rx tx u="" uout=""
   shift || true
   case "$a" in
     status)
-      wgobf_installed && u=$(ufw_port_state "$(wgobf_get PORT)/udp")
+      # ufw медленный (Python) — один вызов на все порты
+      wgobf_installed && { uout=$(ufw_status_text); u=$(ufw_port_state "$(wgobf_get PORT)/udp" "$uout"); }
       { _kv installed:b "$(_b wgobf_installed)"; _kv running:b "$(_b wgobf_running)"
         _kv version "$WGOBF_VERSION"
         if wgobf_installed; then
@@ -15543,23 +18172,42 @@ _api_wgobf() {
           _kv xray_tags:j "$({ xray_installed && xray_tun_supported && xray_tags; } | py json-list)"
           _kv exits "$(if [[ -z "$(exits_nodes)" ]]; then echo none; elif exits_is_up; then echo up; else echo off; fi)"
           _kv exit_nodes:j "$(exits_nodes | py json-list)"
+          # Основной профиль (max-dummy, idle-timeout), профили, профиль новых и IPv6 в туннеле
+          _wgobf_preset main; _kv dummy:n "$PP_DUMMY"; _kv idle:n "$PP_IDLE"
+          _kv default "$(wgobf_default_preset)"; _kv ph_version "$WGOBF_PH_VERSION"
+          _kv presets:j "$(_api_wgobf_presets "$uout" | py json-rows name port:n masking obfb:n dummy:n idle:n engine running:b clients:n ufw)"
+          _kv ipv6:b "$([[ "$(wgobf_get IPV6)" == 1 ]] && echo 1 || echo 0)"; _kv net6 "$(wgobf_get NET6)"
+          _kv ipv6_why "$(wgobf_ipv6_why 2>/dev/null || true)"
         fi; } | api_obj
-      wgobf_installed && wgobf_status "$u"
+      wgobf_installed && wgobf_status "$u" "$uout"
       return 0 ;;
     install) wgobf_install_opts "$@" ;;
+    presets)
+      wgobf_installed || { echo '[]' > "$API_DATA"; return 0; }
+      _api_wgobf_presets "$(ufw_status_text)" | api_rows name port:n masking obfb:n dummy:n idle:n engine running:b clients:n ufw ;;
+    preset)
+      a="${1:-}"; shift || true
+      case "$a" in
+        add) wgobf_preset_add "$@" ;; set) wgobf_preset_set "$@" ;;
+        del) wgobf_preset_del "${1:-}" ;; default) wgobf_preset_default "${1:-}" ;;
+        key) wgobf_rotate_key "${1:-}" ;;
+        *) _api_usage "wgobf preset add|set ИМЯ [port=] [masking=STUN|NONE|MEDIA] [obfb=] [dummy=] [idle=]|del|default|key ИМЯ" ;;
+      esac ;;
+    assign) wgobf_assign "${1:-}" "${2:-}" ;;
+    ipv6) wgobf_ipv6 "${1:-}" ;;
     clients)
       wgobf_installed || { echo '[]' > "$API_DATA"; return 0; }
       dump=$(wg show "$WGOBF_IF" dump 2>/dev/null | tail -n +2 || true); now=$(date +%s)
       while IFS= read -r name; do
-        pub=$(awk -v t="# client=$name" '$0 == t {f = 1; next} f && /^PublicKey = / {print $3; exit}' "$WGOBF_WG_CONF")
-        ip=$(awk -v t="# client=$name" '$0 == t {f = 1; next} f && /^AllowedIPs = / {print $3; exit}' "$WGOBF_WG_CONF")
+        pub=$(wgobf_client_pub "$name"); ip=$(wgobf_client_ip "$name")
         # Рукопожатие и трафик с подъёма wgobf0 (счётчики WireGuard)
         hs="" rx="" tx=""          # у нового клиента строки в dump нет: прошлый не тянется
         read -r hs rx tx < <(awk -v k="$pub" '$1 == k {print $5, $6, $7; exit}' <<< "$dump") || true
         [[ "${hs:-}" =~ ^[0-9]+$ ]] && (( hs > 0 )) && hs=$((now - hs)) || hs=""
         [[ "${rx:-}" =~ ^[0-9]+$ ]] || rx=0; [[ "${tx:-}" =~ ^[0-9]+$ ]] || tx=0
-        printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "${ip%/32}" "$hs" "$rx" "$tx" "$(wgobf_route_of "${ip%/32}")"
-      done < <(wgobf_clients) | api_rows name ip ago:n rx:n tx:n route ;;
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$ip" "$hs" "$rx" "$tx" "$(wgobf_route_of "$ip")" \
+          "$(wgobf_client_preset "$name")" "$pub" "$(wgobf_client_ip6 "$name")"
+      done < <(wgobf_clients) | api_rows name ip ago:n rx:n tx:n route preset pub ip6 ;;
     route) wgobf_route_set "${1:-}" "${2:-}" ;;
     rename)
       [[ -n "${1:-}" && -n "${2:-}" ]] || { _api_usage "wgobf rename СТАРОЕ НОВОЕ"; return; }
@@ -15570,13 +18218,14 @@ _api_wgobf() {
       [[ -n "$name" ]] || { _api_usage "wgobf $a ИМЯ"; return; }
       wgobf_installed || { err "WG + обфускатор не установлен"; return 1; }
       case "$a" in
-        add) wgobf_add_client "$name" || return 1 ;;
+        add) wgobf_add_client "$name" "${2:-}" || return 1 ;;
         del) wgobf_delete_client "$name"; return ;;
-        bundle) wgobf_clients | grep -qxF "$name" || { err "Клиента $name нет"; return 1; } ;;
+        bundle) grep -qxF -- "$name" <<< "$(wgobf_clients)" || { err "Клиента $name нет"; return 1; } ;;
       esac
       dir="$WGOBF_CLIENTS/$name"
-      [[ -f "$dir/phobos-link.txt" && -f "$dir/keenetic.txt" ]] || wgobf_write_bundle "$name" || return 1
+      wgobf_bundle_fresh "$name" || return 1
       { _kv name "$name"; _kv dir "$dir"; _kv phobos:f "$dir/phobos-link.txt"
+        _kv preset "$(wgobf_client_preset "$name")"; _kv pub "$(wgobf_client_pub "$name")"
         _kv files:j "$(for f in wg.conf obfuscator.conf wg-direct.conf phobos.conf keenetic.txt README.txt install-linux.sh; do
                           [[ -f "$dir/$f" ]] && printf '%s\t%s\n' "$f" "$dir/$f"
                         done | py json-rows name path)"; } | api_obj ;;
@@ -15586,8 +18235,21 @@ _api_wgobf() {
     clean) wgobf_set_clean "${1:-}" ;;
     rotate-key) wgobf_rotate_key ;;
     remove) wgobf_remove quiet ;;
-    *) _api_usage "wgobf status|install [ключ=значение...]|clients|add|del|bundle ИМЯ|rename СТАРОЕ НОВОЕ|route ИМЯ|all direct|warp|xray[:выход]|exits[:нода]|restart|masking STUN|NONE|clean 0|1|rotate-key|remove" ;;
+    *) _api_usage "wgobf status|install [ключ=значение...]|clients|add ИМЯ [ПРОФИЛЬ]|del|bundle ИМЯ|rename СТАРОЕ НОВОЕ|route ИМЯ|all direct|warp|xray[:выход]|exits[:нода]|restart|masking STUN|NONE|clean 0|1|rotate-key|presets|preset ...|assign КЛИЕНТ ПРОФИЛЬ|ipv6 on|off|remove" ;;
   esac
+}
+
+# Профили: основной первым — имя, порт, маскировка, obfuscate-bytes (в конфигах),
+# max-dummy, idle, движок, служба работает, клиентов, порт в UFW (off|open|closed)
+_api_wgobf_presets() {  # вывод ufw status
+  local p u
+  for p in main $(wgobf_presets); do
+    _wgobf_preset "$p" || continue
+    if [[ "$p" == main ]]; then u="$WGOBF_UNIT"; else u=$(_wgobf_preset_unit "$p"); fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$p" "$PP_PORT" "$PP_MASK" "$PP_EOBFB" "$PP_DUMMY" "$PP_IDLE" \
+      "$(_wgobf_engine "$PP_MASK" "$PP_OBFB")" "$(_b unit_active "$u")" "$(_wgobf_preset_clients "$p" | grep -c . || true)" \
+      "$(ufw_port_state "$PP_PORT/udp" "${1:-}")"
+  done
 }
 
 # ── Обновление, бот, удаление ─────────────────────────────
@@ -15779,6 +18441,43 @@ _api_vkblock() {
   esac
 }
 
+# ── РФ мимо VPN ───────────────────────────────────────────
+_api_rublock() {
+  local a="${1:-status}" on=0
+  shift || true
+  case "$a" in
+    status)
+      rublock_on && on=1
+      { _kv enabled:b "$on"; _kv active:b "$( (( on )) && _b rublock_rules_ok || echo 0)"
+        _kv nets:n "$(_rublock_get ENTRIES)"
+        _kv updated:n "$(_rublock_get UPDATED)"; _kv src "$(_rublock_get SRC)"; _kv error "$(_rublock_get ERROR)"
+        _kv blocked:n "$( (( on )) && rublock_blocked || echo 0)"
+        _kv rudirect:b "$(_b rudirect_on)"
+        _kv home:b "$(_b test "$(server_country)" = RU)"
+      } | api_obj ;;
+    on) rublock_enable ;;
+    off) rublock_disable ;;
+    update) rublock_update ;;
+    *) _api_usage "rublock status|on|off|update" ;;
+  esac
+}
+
+# ── Почта: порт 25 ────────────────────────────────────────
+_api_smtpblock() {
+  local a="${1:-status}" on=0
+  shift || true
+  case "$a" in
+    status)
+      smtpblock_on && on=1
+      { _kv enabled:b "$on"; _kv active:b "$( (( on )) && _b smtpblock_rules_ok || echo 0)"
+        _kv dropped:n "$( (( on )) && smtpblock_dropped || echo 0)"
+      } | api_obj ;;
+    on) smtpblock_enable ;;
+    off) smtpblock_disable ;;
+    *) _api_usage "smtpblock status|on|off" ;;
+  esac
+}
+
 # ── Перенос из Amnezia (Docker) ───────────────────────────
 # Страна сервера (флаг в шапке панели): вручную или снова по геосервисам;
 # refresh — спросить геосервисы сейчас, не дожидаясь суток
@@ -15825,14 +18524,17 @@ _api_log() {
     module) file="$MOD_LOG" ;;           expire) file="$EXPIRE_LOG" ;;
     cascade) file="$CASCADE_LOG" ;;      warp-health) file="$WARP_HEALTH_LOG" ;;
     dns-health) file="$DNS_HEALTH_LOG" ;; usque) file="$USQUE_LOG" ;;
-    awg) unit="${awg_quick}@$AWG_IF" ;;     warp) unit=awg-warp.service ;;
+    awg) unit="${awg_quick}@${AWG_IF}" ;;     warp) unit=awg-warp.service ;;
     xray) unit="$XRAY_UNIT $XRAY_ROUTING_UNIT" ;; xray-routing) unit="$XRAY_ROUTING_UNIT" ;;
     tun2socks) unit="$T2S_UNIT" ;;       exits) unit="$EXITS_UNIT" ;;
-    dns) unit="$DNS_UNIT" ;;             wgobf) unit="$WGOBF_UNIT" ;;
+    dns) unit="$DNS_UNIT" ;;
+    # Обфускатор — основной и службы профилей одним журналом
+    wgobf) unit="$WGOBF_UNIT"; for u in $(wgobf_presets); do unit+=" $(_wgobf_preset_unit "$u")"; done ;;
     bot) unit="$BOT_UNIT" ;;             web) file="$WEB_LOG" ;;
     antiscan) file="$ANTISCAN_LOG" ;;   vkblock) file="$VKBLOCK_LOG" ;;
+    rublock) file="$RUBLOCK_LOG" ;;
     rudirect) file="$RUDIRECT_LOG" ;;   tunfail) file="$TUNFAIL_LOG" ;;
-    *) _api_usage "log manager|install|module|expire|cascade|warp-health|dns-health|usque|awg|warp|xray|xray-routing|tun2socks|exits|dns|wgobf|bot|web|antiscan|vkblock|rudirect|tunfail [строк]"; return ;;
+    *) _api_usage "log manager|install|module|expire|cascade|warp-health|dns-health|usque|awg|warp|xray|xray-routing|tun2socks|exits|dns|wgobf|bot|web|antiscan|vkblock|rublock|rudirect|tunfail [строк]"; return ;;
   esac
   if [[ -n "$file" ]]; then
     [[ -f "$file" ]] || { info "Журнала $file нет"; return 0; }
@@ -15920,15 +18622,16 @@ _api_readonly() {
   [[ "$a $b" != *[[:space:]]*[[:space:]]* ]] || return 1
   case "$a $b $c" in
     "server params "|"server params check"|"bot proxy get"|"bot proxy check"|"bot proxy candidates"|"bot webapp get"|\
-    "tunnels fail "|"tunnels fail list") return 0 ;;
+    "tunnels fail "|"tunnels fail list"|"backup key "|"backup key status"|"xray sub "|"xray sub status"|\
+    "xray observatory "|"xray observatory get") return 0 ;;
   esac
   case "$a $b" in
     "server info"|"module report"|"module tags"|"module check"|"module backups"|"clients "|"clients list"|\
-    "client conf"|"traffic daily"|"traffic now"|"backup list"|"backup inspect"|"tunnels "|"tunnels status"|\
+    "client conf"|"traffic daily"|"traffic now"|"backup list"|"backup inspect"|"backup pack"|"tunnels "|"tunnels status"|\
     "tunnels clients"|"warp status"|"warp probe"|"xray status"|"xray probe"|"xray diag"|"t2s status"|"exits status"|"cascade list"|\
-    "cascade diag"|"dns status"|"wgobf status"|"wgobf clients"|"update status"|"update check"|"update changelog"|\
+    "cascade diag"|"dns status"|"wgobf status"|"wgobf clients"|"wgobf presets"|"update status"|"update check"|"update changelog"|\
     "bot status"|"cert "|"cert status"|"cert find"|"web status"|"antiscan status"|"amnezia "|"amnezia status"|\
-    "amnezia scan"|"vkblock "|"vkblock status"|"entry "|"entry list"|"rudirect "|"rudirect status"|"diag route") return 0 ;;
+    "amnezia scan"|"vkblock "|"vkblock status"|"rublock "|"rublock status"|"smtpblock "|"smtpblock status"|"entry "|"entry list"|"rudirect "|"rudirect status"|"diag route") return 0 ;;
   esac
   return 1
 }
@@ -15979,6 +18682,8 @@ api_dispatch() {
     web) _api_web "$@" ;;
     antiscan) _api_antiscan "$@" ;;
     vkblock) _api_vkblock "$@" ;;
+    rublock) _api_rublock "$@" ;;
+    smtpblock) _api_smtpblock "$@" ;;
     amnezia) _api_amnezia "$@" ;;
     country) _api_country "$@" ;;
     uninstall) _api_uninstall "$@" ;;
@@ -15986,7 +18691,7 @@ api_dispatch() {
     job) _api_job "$@" ;;
     help)
       echo "Разделы: status server module clients client mimicry traffic diag backup tunnels warp xray t2s"
-      echo "         exits cascade entry dns wgobf update bot cert web antiscan vkblock rudirect amnezia country uninstall log job version"
+      echo "         exits cascade entry dns wgobf update bot cert web antiscan vkblock rublock smtpblock rudirect amnezia country uninstall log job version"
       echo "Подсказка по разделу: awg2 api РАЗДЕЛ" ;;
     *) err "Неизвестная команда: $cmd — awg2 api help"; return 2 ;;
   esac
@@ -15997,7 +18702,8 @@ _api_job_prepare() {
   local dir="$API_JOBS/${1:-}"
   [[ "${1:-}" =~ ^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}$ && -f "$dir/cmd" ]] || return 1
   mapfile -d '' -t API_ARGS < "$dir/cmd"
-  [[ -f "$dir/stdin" ]] && cp "$dir/stdin" "$API_IN"
+  # stdin задачи (там бывает пароль бэкапа) — один раз: прочитан и удалён
+  [[ -f "$dir/stdin" ]] && cp "$dir/stdin" "$API_IN" && rm -f "$dir/stdin"
   API_STDIN_READ=1
   API_LOG="$dir/log"
   API_RESULT="$dir/result.json"
@@ -16031,6 +18737,10 @@ api_main() {
     expire_watchdog || true
     antiscan_watchdog || true
     vkblock_watchdog || true
+    rublock_watchdog || true
+    smtpblock_watchdog || true
+    kfix_watchdog || true
+    xray_sub_watchdog || true
     rudirect_watchdog || true
     tunfail_watchdog || true
     if _api_readonly "${API_ARGS[@]}"; then
@@ -16065,8 +18775,11 @@ awg2 $VERSION — AmneziaWG 2.0 / 3.1 для Ubuntu 24.04+ и Debian 12+
   awg2 --tunnel Т up|down|restart
                                 Т: warp | xray | tun2socks | exits | dns
   awg2 --xray-balancer С        С: random | roundRobin | leastPing | leastLoad | off
+  awg2 --xray-observatory …     url URL | interval 10s|15s|30s|1m|2m | concurrency on|off
   awg2 --xray-ru-update         обновить РФ-базы Xray
-  awg2 --wgobf add|del|bundle ИМЯ | rotate-key | restart
+  awg2 --wgobf add ИМЯ [ПРОФИЛЬ] | del|bundle ИМЯ | rotate-key [ПРОФИЛЬ] | restart
+  awg2 --wgobf preset add|set ИМЯ [masking=] [obfb=] [dummy=] [idle=] | preset del|default ИМЯ
+  awg2 --wgobf assign КЛИЕНТ ПРОФИЛЬ | ipv6 on|off
   awg2 --status                 сводка состояния
   awg2 api КОМАНДА              JSON-интерфейс для Telegram-бота (awg2 api help)
   awg2 --version
@@ -16140,12 +18853,17 @@ main() {
       AUTO_MODE=1
       xray_installed || { err "Xray не установлен"; exit 1; }
       xray_balancer "$2" && exit 0 || exit 1 ;;
+    --xray-observatory)
+      [[ -n "${2:-}" && -n "${3:-}" ]] \
+        || { err "Использование: awg2 --xray-observatory url|interval|concurrency ЗНАЧЕНИЕ"; exit 1; }
+      AUTO_MODE=1
+      xray_observatory "$2" "$3" && exit 0 || exit 1 ;;
     --xray-ru-update)
       xray_ru_on || { info "РФ-правила Xray выключены — обновлять нечего"; exit 0; }
       xray_ru_update || exit 1
       info "Новые базы подхватятся при перезапуске туннеля Xray"
       exit 0 ;;
-    --wgobf) AUTO_MODE=1; wgobf_cli "${2:-}" "${3:-}" "${4:-}" && exit 0 || exit 1 ;;
+    --wgobf) AUTO_MODE=1; wgobf_cli "${@:2}" && exit 0 || exit 1 ;;
     "") [[ "${AUTOINSTALL:-}" == 1 ]] && { AUTO_MODE=1; do_autoinstall; exit; } ;;
     *) err "Неизвестный аргумент: $1"; info "awg2 --help — список аргументов"; exit 1 ;;
   esac
@@ -21151,5 +23869,5 @@ if __name__ == "__main__":
     main()
 __AWG2_PY_HELPER__
 
-_BUILD_SUM=e4c99424f8cd4713
+_BUILD_SUM=567774e1e8c798df
 main "$@"
