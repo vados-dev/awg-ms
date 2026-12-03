@@ -116,7 +116,7 @@ USQUE_LOG="/var/log/awg-usque.log"
 USQUE_FALLBACK_VER="4.2.1"
 WGCF_FALLBACK_VERS=(2.2.30 2.2.29 2.2.28)
 
-DNS_PROXY_ADDR="127.0.0.1"
+DNS_PROXY_ADDR="127.0.2.1"
 DNS_PROXY_PORT=53
 DNS_PROXY_CONF="/etc/dnscrypt-proxy/dnscrypt-proxy.toml"
 DNS_PROXY_STATE="/etc/dnscrypt-proxy/awg.state"
@@ -125,7 +125,7 @@ DNS_PROXY_BACKUP_CONF="/etc/dnscrypt-proxy/dnscrypt-proxy.toml.awg-backup"
 DNS_PERSIST_SCRIPT="/usr/local/bin/awg-dns-persist.sh"
 DNS_HEALTH_SCRIPT="/usr/local/bin/awg-dns-healthcheck.sh"
 DNS_HEALTH_LOG="/var/log/awg-dns-health.log"
-DNS_SYSCTL="/etc/sysctl.d/99-awg-dns.conf"
+DNS_SYSCTL="/etc/sysctl.d/97-awg-dns.conf"
 
 CASCADE_DIR="/etc/awg-cascade"
 CASCADE_RULES="$CASCADE_DIR/rules.conf"
