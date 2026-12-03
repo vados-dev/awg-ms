@@ -414,14 +414,14 @@ firewall="firewalld"
 #LINE='━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━'
 #hdr() { cecho sB ${LINE}; cecho sW "  $*"; cecho sB ${LINE}; }
 #ok_box() { cecho sG ${LINE}; cecho sW "  $*"; cecho sG ${LINE}; }
-#answer_box() { cecho sY " ⚡ $*"; }
-#cmd() { cecho sY "[✨]#: $(printf '%q ' "$@")" >&2; }
-#ok() { local rc="$?" m="${1:-}"; [ -z "$m" ] && m="rc=${rc}"; [ "$rc" -eq 0 ] && ok_color " √ $m" || err_color " ✘ $m"; return "$rc"; }
-#log()  { cecho sB " 📋 INFO: [$me_name] - $*."; }
-#warn() { cprintf sY " ⚡ WARN:" >&2; cprintf sW " [$me_name] - $*." >&2; printf '\n' >&2; }
-#err()  { cprintf R  " ⚫ ERROR:" >&2; cprintf sW " [$me_name] - $*!" >&2; printf '\n' >&2; }
+answer_box() { cecho sY " ⚡ $*"; }
+cmd() { cecho sY "[✨]#: $(printf '%q ' "$@")" >&2; }
+ok() { local rc="$?" m="${1:-}"; [ -z "$m" ] && m="rc=${rc}"; [ "$rc" -eq 0 ] && ok_color " √ $m" || err_color " ✘ $m"; return "$rc"; }
+log()  { cecho sB " 📋 INFO: [$me_name] - $*."; }
+warn() { cprintf sY " ⚡ WARN:" >&2; cprintf sW " [$me_name] - $*." >&2; printf '\n' >&2; }
+err()  { cprintf R  " ⚫ ERROR:" >&2; cprintf sW " [$me_name] - $*!" >&2; printf '\n' >&2; }
 #die()  { cprintf sR " ❌ CRITICAL: [$me_name] - $*!" >&2; printf '\n' >&2; exit 1; }
-#prompt_yn() { local d="${2,,}"; [ "$d" = "y" ] && cprintf sW "$1 [Y/n]: " || cprintf sW "$1 [y/N]: "; }
+prompt_yn() { local d="${2,,}"; [ "$d" = "y" ] && cprintf sW "$1 [Y/n]: " || cprintf sW "$1 [y/N]: "; }
 
 [ "$(id -u)" -eq 0 ] || die "Запускайте от root."
 
@@ -23869,5 +23869,5 @@ if __name__ == "__main__":
     main()
 __AWG2_PY_HELPER__
 
-_BUILD_SUM=27507925e92aff4c
+_BUILD_SUM=cba77e97bd9d076d
 main "$@"
