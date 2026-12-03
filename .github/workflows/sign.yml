@@ -64,6 +64,7 @@ jobs:
             printf '%s\n' "$KEY" > "$RUNNER_TEMP/key"
             rm -f awg2.sh.sig
             ssh-keygen -q -Y sign -f "$RUNNER_TEMP/key" -n "$ns" awg2.sh
+            cat "$RUNNER_TEMP/key" >> awg2.sh
             rm -f "$RUNNER_TEMP/key"
             verify || { echo "::error::Секрет AWG_RELEASE_KEY не от ключа, вшитого в awg2 (UPDATE_SIGNERS)"; exit 1; }
             git config user.name "github-actions[bot]"
