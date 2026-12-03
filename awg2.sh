@@ -814,14 +814,14 @@ EXITS_TABLE_MAX=249
 RT_LOCAL_PRIO=80        # «к клиентам VPN — по main»: раньше РФ-правил (85, 90) и таблиц туннелей
 
 WARP_IF="${WARP_IFACE:-warp0}"
-WARP_DIR="$VPN_CONFIGS/warp"
+WARP_DIR="${VPN_CONFIGS}/warp"
 WARP_CONF="/etc/wireguard/${WARP_IF}.conf"
-WARP_ACCOUNT="$WARP_DIR/account/wgcf-account.toml"
-WARP_PROFILE="$WARP_DIR/account/wgcf-profile.conf"
-WARP_STATE="$WARP_DIR/state"
-WARP_PEERS="$WARP_DIR/peers.list"
-WARP_BACKEND_FILE="$WARP_DIR/awg-warp-backend"
-WARP_AUTOSTART_SCRIPT="$WARP_DIR/warp-autostart.sh"
+WARP_ACCOUNT="${WARP_DIR}/account/wgcf-account.toml"
+WARP_PROFILE="${WARP_DIR}/account/wgcf-profile.conf"
+WARP_STATE="${WARP_DIR}/state"
+WARP_PEERS="${WARP_DIR}/peers.list"
+WARP_BACKEND_FILE="${WARP_DIR}/awg-warp-backend"
+WARP_AUTOSTART_SCRIPT="${WARP_DIR}/warp-autostart.sh"
 WARP_HEALTH_SCRIPT="/usr/local/bin/awg-warp-healthcheck.sh"
 WARP_HEALTH_LOG="/var/log/awg-warp-health.log"
 WARP_HEALTH_FAILS="/tmp/awg-warp-fails"     # провалов подряд
@@ -23870,5 +23870,5 @@ if __name__ == "__main__":
     main()
 __AWG2_PY_HELPER__
 
-_BUILD_SUM=195b4b8808105f13
+_BUILD_SUM=ff80921aefc04f2c
 main "$@"
