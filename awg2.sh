@@ -730,6 +730,7 @@ rhel_check_module() {
 # Пути и константы. Все имена файлов совпадают с прежними версиями awg2:
 # новая версия подхватывает уже работающий сервер без миграции.
 
+VPN_CONFIGS="/etc/VPN/configs"
 SCRIPT_PATH="/usr/local/bin/awg2"
 STATE_DIR="/var/lib/awg2"
 LOG_FILE="/var/log/awg-manager.log"
@@ -739,7 +740,7 @@ INSTALL_LOG="/var/log/awg2-install.log"
 AWG_DIR="/etc/amnezia/amneziawg"
 AWG_IF="${AWG_IFACE:-awg31}"
 SERVER_CONF="$AWG_DIR/${AWG_IF}.conf"
-AWG_CONF_DIR="/etc/VPN/configs/${AWG_IF}"
+AWG_CONF_DIR="$VPN_CONFIGS/${AWG_IF}"
 CLIENT_DIR="${AWG_CONF_DIR}/clients"                 # клиенты: /root/<имя>_awg2.conf | _awg3.conf
 AUTOSTART_DROPIN="/etc/systemd/system/awg31-quick@${AWG_IF}.service.d"
 MODULES_LOAD_FILE="/etc/modules-load.d/amneziawg.conf"
@@ -813,38 +814,38 @@ EXITS_TABLE_MAX=249
 RT_LOCAL_PRIO=80        # «к клиентам VPN — по main»: раньше РФ-правил (85, 90) и таблиц туннелей
 
 WARP_IF="${WARP_IFACE:-warp0}"
-WARP_DIR="/etc/wgcf"
+WARP_DIR="$VPN_CONFIGS/warp"
 WARP_CONF="/etc/wireguard/${WARP_IF}.conf"
-WARP_ACCOUNT="$WARP_DIR/wgcf-account.toml"
-WARP_PROFILE="$WARP_DIR/wgcf-profile.conf"
+WARP_ACCOUNT="$WARP_DIR/account/wgcf-account.toml"
+WARP_PROFILE="$WARP_DIR/account/wgcf-profile.conf"
 WARP_STATE="$WARP_DIR/state"
 WARP_PEERS="$WARP_DIR/peers.list"
-WARP_BACKEND_FILE="/etc/awg-warp-backend"
+WARP_BACKEND_FILE="$WARP_DIR/awg-warp-backend"
 WARP_AUTOSTART_SCRIPT="$WARP_DIR/warp-autostart.sh"
 WARP_HEALTH_SCRIPT="/usr/local/bin/awg-warp-healthcheck.sh"
 WARP_HEALTH_LOG="/var/log/awg-warp-health.log"
 WARP_HEALTH_FAILS="/tmp/awg-warp-fails"     # провалов подряд
 WARP_HEALTH_RETRY="/tmp/awg-warp-retry"     # попыток вернуть WARP после отказа
 WARPSCOUT_BIN="/usr/local/bin/warpscout"
-WARPSCOUT_DIR="/etc/warpscout"
+WARPSCOUT_DIR="$WARP_DIR/warpscout"
 WARPSCOUT_ACCOUNT="$WARPSCOUT_DIR/warpscout-account.json"
 WARPSCOUT_FOUND="$WARPSCOUT_DIR/found.conf"      # конфиг лучшего узла от сканера (-conf), до переноса в профиль
-WARP_SCOUT_COUNTRY="$WARP_DIR/scout-country"     # страна последнего поиска узла: её держит и автопилот
+WARP_SCOUT_COUNTRY="$WARPSCOUT_DIR/scout-country"     # страна последнего поиска узла: её держит и автопилот
 WARP_AUTOPILOT="$WARP_DIR/autopilot"             # есть файл — автопилот: WARP молчит — сначала другой узел
 WARP_AUTOPILOT_LAST="/tmp/awg-warp-autopilot"    # время последней попытки автопилота (не чаще раза в 30 минут)
 WARP_AUTOPILOT_GAP=1800
 WARP_JUNK_TIME=600                               # перебор параметров find-junk — не дольше, секунд
-USQUE_DIR="/etc/usque"
+USQUE_DIR="$WARP_DIR/usque"
 USQUE_CONF="$USQUE_DIR/config.json"
 USQUE_BIN="/usr/local/bin/usque"
 USQUE_UP_HOOK="$USQUE_DIR/on-connect.sh"
 USQUE_DOWN_HOOK="$USQUE_DIR/on-disconnect.sh"
-USQUE_SYSCTL="/etc/sysctl.d/99-awg-usque.conf"
+USQUE_SYSCTL="/etc/sysctl.d/97-awg-usque.conf"
 USQUE_LOG="/var/log/awg-usque.log"
 USQUE_FALLBACK_VER="4.2.1"
 WGCF_FALLBACK_VERS=(2.2.30 2.2.29 2.2.28)
 
-DNS_PROXY_ADDR="127.0.2.1"
+DNS_PROXY_ADDR="127.0.0.1"
 DNS_PROXY_PORT=53
 DNS_PROXY_CONF="/etc/dnscrypt-proxy/dnscrypt-proxy.toml"
 DNS_PROXY_STATE="/etc/dnscrypt-proxy/awg.state"
@@ -23869,5 +23870,5 @@ if __name__ == "__main__":
     main()
 __AWG2_PY_HELPER__
 
-_BUILD_SUM=cba77e97bd9d076d
+_BUILD_SUM=195b4b8808105f13
 main "$@"
